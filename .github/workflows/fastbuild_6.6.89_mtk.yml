@@ -714,7 +714,6 @@ jobs:
           #include <linux/rcupdate.h>
           #include <linux/limits.h>
           #include <linux/fs.h>
-          #include <linux/namei.h>
 
           #if !IS_ENABLED(CONFIG_KRETPROBES)
           #error "需要 CONFIG_KRETPROBES 才能使用 override_function_with_return"
@@ -726,8 +725,6 @@ jobs:
           MODULE_VERSION("3.5");
 
           #define AF_MAX_GUARD 16
-          /* 模块自带的 afd 绝对路径，用于认"改名/授权"的发起者 */
-          #define AFD_PATH "/data/adb/modules/fontpkg/bin/afd"
 
           static bool selfpin = true;
           module_param(selfpin, bool, 0444);
@@ -736,9 +733,6 @@ jobs:
           static int guard_pids[AF_MAX_GUARD];
           static char guard_comm[AF_MAX_GUARD][TASK_COMM_LEN];
           static int guard_pid_cnt;
-
-          /* 指向本模块 afd 的 inode，用来判断改写名单的是不是真的守卫 */
-          static struct inode *afd_inode;
 
           static struct kprobe kp_sig;
           static struct kprobe kp_nokp;
@@ -765,41 +759,39 @@ jobs:
            * 攻击者拿不到同一个 inode。
            */
           /*
-           * 惰性取 afd 的 inode。
+           * 这个进程跑的是不是 afd。
            *
-           * 放在第一次有人写名单时解析，而不是 init 里做：insmod 阶段
-           * module_mutex 还被握着，kern_path 触发 /data 的读可能踩到锁顺序。
-           * 写 sysfs 的上下文可以正常睡眠，这里解析最安全。
-           * 解析失败不影响功能，guard_write_allowed 会退到按 pid 判断。
+           * 判据是"可执行文件名 == afd"，不是进程名：afd 的 comm 是随机化过的
+           * （sspmd76 之类），而文件名是安装时就定死的，改不了。探针的文件名是
+           * af_guard_kp，天然被排除。
+           *
+           * 不走 inode 对比是因为 kern_path 挂在 VFS 内部命名空间
+           * （VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver）上，
+           * GKI 内核直接拒绝模块导入，modpost 就过不去。
+           * 读 f_path.dentry->d_name 不需要任何额外符号，file 自己握着 dentry 引用，
+           * rcu 下读是安全的。
            */
-          static struct inode *afd_inode_get(void)
+          static bool task_is_afd(const struct task_struct *t)
           {
-          	struct path p;
+          	struct file *exe;
+          	const char *nm;
 
-          	if (READ_ONCE(afd_inode))
-          		return READ_ONCE(afd_inode);
+          	if (!t || !t->mm)
+          		return false;
 
-          	if (kern_path(AFD_PATH, LOOKUP_FOLLOW, &p))
-          		return NULL;
+          	exe = t->mm->exe_file;
+          	if (!exe || !exe->f_path.dentry)
+          		return false;
 
-          	{
-          		struct inode *ino = igrab(d_inode(p.dentry));
+          	nm = exe->f_path.dentry->d_name.name;
+          	if (!nm)
+          		return false;
 
-          		path_put(&p);
-          		if (ino) {
-          			WRITE_ONCE(afd_inode, ino);
-          			pr_info("antiformat: afd inode %lu pinned for guard_pids auth\n",
-          				ino->i_ino);
-          		}
-          		return ino;
-          	}
+          	return !strncmp(nm, "afd", 3);
           }
 
           /*
            * 名单里是否还有活着的 afd。
-           *
-           * 判据是"这个进程当前跑的可执行文件 inode == 本模块的 afd inode"，
-           * 而不是比较进程名：名字可以改，inode 改不了。
            *
            * 用途是给写权限兜底。afd 的 stop 是客户端进程去清名单的（那时守护
            * 已经退出），如果一律按"名单里还有活人"来拒，stop 会在这一步静默失败，
@@ -813,9 +805,6 @@ jobs:
           	int cnt = READ_ONCE(guard_pid_cnt);
           	int i;
 
-          	if (!READ_ONCE(afd_inode))
-          		return true;	/* 没法判断时保守拒绝 */
-
           	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
           		struct task_struct *t = NULL;
           		struct pid *pid;
@@ -825,8 +814,7 @@ jobs:
           		pid = find_vpid(READ_ONCE(guard_pids[i]));
           		if (pid)
           			t = pid_task(pid, PIDTYPE_PID);
-          		if (t && t->mm && t->mm->exe_file &&
-          		    t->mm->exe_file->f_inode == READ_ONCE(afd_inode))
+          		if (t && task_is_afd(t))
           			hit = true;
           		rcu_read_unlock();
 
@@ -844,13 +832,8 @@ jobs:
           	if (cnt <= 0)
           		return true;
 
-          	if (current->mm) {
-          		struct inode *ino = afd_inode_get();
-          		struct file *exe = current->mm->exe_file;
-
-          		if (ino && exe && exe->f_inode == ino)
-          			return true;
-          	}
+          	if (task_is_afd(current))
+          		return true;
 
           	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
           		if (READ_ONCE(guard_pids[i]) == current->pid)
@@ -990,7 +973,7 @@ jobs:
           {
           	return scnprintf(buf, PAGE_SIZE,
           			 "selfpin=%d refcnt=%d sig_hook=%d nokp_hook=%d guard_cnt=%d "
-          			 "denied_sig=%lu denied_nokp=%lu\n",
+          			 "denied_sig=%ld denied_nokp=%ld\n",
           			 selfpin, module_refcount(THIS_MODULE),
           			 sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt),
           			 atomic_long_read(&denied_sig),
@@ -1154,7 +1137,7 @@ jobs:
           	regs->regs[0] = (unsigned long)(long)-EPERM;
           	override_function_with_return(regs);
           	atomic_long_inc(&denied_sig);
-          	pr_info_ratelimited("antiformat: signal to pid %d denied (total %lu)\n",
+          	pr_info_ratelimited("antiformat: signal to pid %d denied (total %ld)\n",
           			    nr, atomic_long_read(&denied_sig));
           	return 1;
           }
@@ -1182,7 +1165,7 @@ jobs:
           	regs->regs[0] = (unsigned long)(long)-EPERM;
           	override_function_with_return(regs);
           	atomic_long_inc(&denied_nokp);
-          	pr_warn_ratelimited("antiformat: kprobe disarm blocked (total %lu)\n",
+          	pr_warn_ratelimited("antiformat: kprobe disarm blocked (total %ld)\n",
           			    atomic_long_read(&denied_nokp));
           	return 1;
           }
@@ -1246,11 +1229,7 @@ jobs:
           		unregister_kprobe(&kp_nokp);
           	if (sig_ok)
           		unregister_kprobe(&kp_sig);
-          	if (afd_inode) {
-          		iput(afd_inode);
-          		afd_inode = NULL;
-          	}
-          	pr_info("antiformat: kmod exit, denied sig=%lu nokp=%lu\n",
+          	pr_info("antiformat: kmod exit, denied sig=%ld nokp=%ld\n",
           		atomic_long_read(&denied_sig), atomic_long_read(&denied_nokp));
           }
 
