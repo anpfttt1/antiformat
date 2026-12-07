@@ -827,10 +827,24 @@ jobs:
             fi
           fi
           echo "Module.symvers 行数: $(wc -l < out/Module.symvers)"
-                    make -j$(nproc) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-            CC="clang" LD="ld.lld" HOSTLD=ld.lld O=out \
-            M="$WORKDIR/antiformat_kmod" modules
-          cp "$WORKDIR/antiformat_kmod/af_guard_kmod.ko" "$WORKDIR/"
+                    rm -rf antiformat_kmod
+          cp -r "$WORKDIR/antiformat_kmod" antiformat_kmod
+          echo "=== 方式一：树外模块（相对路径 M=）==="
+          if make -j$(nproc) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               CC="clang" LD="ld.lld" HOSTLD=ld.lld O=out \
+               M=antiformat_kmod modules; then
+            cp antiformat_kmod/af_guard_kmod.ko "$WORKDIR/"
+          else
+            echo "=== 方式一失败，改用方式二：树内 drivers/af_guard ==="
+            rm -rf drivers/af_guard
+            mkdir -p drivers/af_guard
+            cp antiformat_kmod/af_guard_kmod.c drivers/af_guard/
+            echo 'obj-m += af_guard_kmod.o' > drivers/af_guard/Makefile
+            grep -q "af_guard" drivers/Makefile || echo 'obj-m += af_guard/' >> drivers/Makefile
+            make -j$(nproc) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+                 CC="clang" LD="ld.lld" HOSTLD=ld.lld O=out modules
+            find out -name "af_guard_kmod.ko" -exec cp {} "$WORKDIR/" \;
+          fi
           echo "=== 产物信息 ==="
           modinfo "$WORKDIR/af_guard_kmod.ko" | grep -E "vermagic|version|depends|description"
           ls -l "$WORKDIR/af_guard_kmod.ko"
