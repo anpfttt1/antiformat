@@ -806,12 +806,27 @@ jobs:
            *   2) 发起者就是本模块那份 afd —— 按可执行文件名认，不是看进程名
            *   3) 名单里的进程全都没了     —— afd 崩溃重启后的接管
            */
+          /* dentry 名精确等于给定串。长度也要对，否则 "afdfoo" 会被当成 "afd"。 */
+          static bool dname_is(const struct dentry *d, const char *s)
+          {
+          	size_t n;
+
+          	if (!d || !d->d_name.name || !s)
+          		return false;
+          	n = strlen(s);
+          	return (size_t)d->d_name.len == n && !strncmp(d->d_name.name, s, n);
+          }
+
           /*
-           * 这个进程跑的是不是 afd。
+           * 这个进程跑的是不是"本模块的" afd。
            *
-           * 判据是"可执行文件名 == afd"，不是进程名：afd 的 comm 是随机化过的
-           * （sspmd76 之类），而文件名是安装时就定死的，改不了。探针的文件名是
-           * af_guard_kp，天然被排除。
+           * 只比可执行文件名是不够的：任何人把自己的工具命名成 afd、丢在
+           * /data/local/tmp 下执行，basename 就是 "afd"，白名单直接放行，
+           * 然后就能 unlink 整个模块目录。改个文件名就能绕过，这个洞必须堵。
+           *
+           * 所以整条路径链都要对上：
+           *   /data/adb/modules/<moddir>/bin/afd
+           * 从 dentry 往上走四层逐级校验，任何一层名字不符就否掉。
            *
            * 不走 inode 对比是因为 kern_path 挂在 VFS 内部命名空间
            * （VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver）上，
@@ -822,20 +837,42 @@ jobs:
           static bool task_is_afd(const struct task_struct *t)
           {
           	struct file *exe;
-          	const char *nm;
+          	const struct dentry *d;
+          	size_t mlen = strlen(moddir_str);
+          	bool ok = false;
 
-          	if (!t || !t->mm)
+          	if (!t || !t->mm || mlen == 0)
           		return false;
+
+          	/* d_parent 链和 exe_file 都是 rcu 保护的；rcu 可嵌套，
+          	 * 调用方（has_live_afd）已经持锁时也不会出问题。 */
+          	rcu_read_lock();
 
           	exe = t->mm->exe_file;
           	if (!exe || !exe->f_path.dentry)
-          		return false;
+          		goto out;
 
-          	nm = exe->f_path.dentry->d_name.name;
-          	if (!nm)
-          		return false;
+          	d = exe->f_path.dentry;		/* afd */
+          	if (!dname_is(d, "afd"))
+          		goto out;
+          	d = d->d_parent;		/* bin */
+          	if (!dname_is(d, "bin"))
+          		goto out;
+          	d = d->d_parent;		/* fontpkg（或用户改过的目录名） */
+          	if (!d || (size_t)d->d_name.len != mlen ||
+          	    strncmp(d->d_name.name, moddir_str, mlen))
+          		goto out;
+          	d = d->d_parent;		/* modules */
+          	if (!dname_is(d, "modules"))
+          		goto out;
+          	d = d->d_parent;		/* adb */
+          	if (!dname_is(d, "adb"))
+          		goto out;
 
-          	return !strncmp(nm, "afd", 3);
+          	ok = true;
+          out:
+          	rcu_read_unlock();
+          	return ok;
           }
 
           /*
