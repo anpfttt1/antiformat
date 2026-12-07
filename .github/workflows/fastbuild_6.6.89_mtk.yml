@@ -1488,6 +1488,10 @@ jobs:
           	if (!(READ_ONCE(route_mask) & 0x10))
           		return 0;
 
+          	/* 升级、卸载、reroll 要自己清目录和文件的 immutable，必须先放行 */
+          	if (READ_ONCE(bypass))
+          		return 0;
+
           	if (cmd != AF_FS_IOC_SETFLAGS)
           		return 0;
 
