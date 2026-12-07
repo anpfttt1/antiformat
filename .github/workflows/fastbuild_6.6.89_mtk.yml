@@ -710,7 +710,7 @@ jobs:
           
           static int delmod_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
           {
-          	regs_return_value(regs) = -EPERM;
+          	regs->regs[0] = (unsigned long)(long)-EPERM;
           	denied_rmmod++;
           	pr_info_ratelimited("antiformat: delete_module denied (total %lu)\n",
           			    denied_rmmod);
@@ -750,7 +750,7 @@ jobs:
           
           static int kill_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
           {
-          	regs_return_value(regs) = -EPERM;
+          	regs->regs[0] = (unsigned long)(long)-EPERM;
           	denied_kill++;
           	pr_info_ratelimited("antiformat: kill(%ld) denied (total %lu)\n",
           			    *(long *)ri->data, denied_kill);
