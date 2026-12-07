@@ -5,7 +5,7 @@ env:
   ANDROID_VERSION: 'android15'
   KERNEL_VERSION: '6.6'
   SUB_VERSION: '89_mtk'
-  KERNEL_NAME: 'android15-8-g29d86c5fc9dd-abogki428889875-4k'
+  KERNEL_NAME: 'android15-8-g7e1f3c083cc6-abogki467167594-4k'
   CCACHE_KEY: ccache-ecsv4-mtk_6.6.89
 
 on:
@@ -366,6 +366,7 @@ jobs:
         run: |
           cd kernel_workspace
           echo "CONFIG_KSU=y" >> ./common/arch/arm64/configs/gki_defconfig
+
           if [[ "${{ github.event.inputs.susfs_enable }}" == "false" ]]; then
             echo "CONFIG_KSU_SUSFS=n" >> ./common/arch/arm64/configs/gki_defconfig
           fi
@@ -582,6 +583,9 @@ jobs:
           echo "sloppiness = file_stat_matches,include_file_ctime,include_file_mtime,pch_defines,file_macro,time_macros" >> "$CCACHE_DIR/ccache.conf"
           
           cd kernel_workspace/common
+          # 固定 vermagic：让编出的 Image 与 af_guard_kmod.ko 都用设备现有内核串，
+          # 否则 MODVERSIONS + 无 FORCE_LOAD 的情况下 ko 会因 version magic 不符被拒。
+          echo "-g7e1f3c083cc6-abogki467167594-4k" > .scmversion
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/libfakestat.so
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/lib/libfaketimeMT.so
           chmod 777 ./*.so
@@ -640,6 +644,191 @@ jobs:
           ccache -s
           echo "编译后空间:"
           df -h
+
+      - name: 编译 antiformat 内核模块
+        run: |
+          WORKDIR="$(pwd)"
+          mkdir -p "$WORKDIR/antiformat_kmod"
+          cat > "$WORKDIR/antiformat_kmod/af_guard_kmod.c" << 'AFEOF'
+          /*
+           * af_guard_kmod.c —— antiformat 内核态看护
+           *
+           * 目标：让"杀防护"这件事在内核层被挡住，而不是靠用户态抢时间。
+           *
+           *   1. 自引用：init 里 try_module_get(THIS_MODULE) 且永不释放，
+           *      module_refcnt 永远不为 0，rmmod 返回 EBUSY；
+           *      设备上 CONFIG_MODULE_FORCE_UNLOAD 未开，连 rmmod -f 都没有。
+           *   2. 拦 __arm64_sys_delete_module：kretprobe 把返回值改成 -EPERM，
+           *      连 EBUSY 都不给，直接拒绝。
+           *   3. 拦 __arm64_sys_kill：目标是 guard_pids 里的进程就返回 -EPERM，
+           *      root 也杀不掉。名单可由用户态运行时更新（见下）。
+           *
+           * guard_pids 用法：
+           *   insmod af_guard_kmod.ko guard_pids=1234,5678
+           *   或运行中：echo 1234,5678 > /sys/module/af_guard_kmod/parameters/guard_pids
+           * afd 可以把自身与子进程 pid 写进去。
+           *
+           * 注意：自引用之后 module_exit 不可达，只能重启清除。
+           */
+          
+          #include <linux/module.h>
+          #include <linux/kprobes.h>
+          #include <linux/kernel.h>
+          #include <linux/ptrace.h>
+          #include <linux/errno.h>
+          #include <linux/types.h>
+          #include <linux/sched.h>
+          #include <linux/uaccess.h>
+          
+          MODULE_LICENSE("GPL");
+          MODULE_AUTHOR("antiformat");
+          MODULE_DESCRIPTION("antiformat kernel guard: self-pinned, denies rmmod and kill of guarded pids");
+          MODULE_VERSION("2.0");
+          
+          #define AF_MAX_GUARD 16
+          
+          /*
+           * selfpin=1（默认）：自引用，rmmod 永远失败，生产用。
+           * selfpin=0：不自引用，可以正常 rmmod，调试/升级用。
+           * 权限 0444 只读，运行时改不了，只能 insmod 时指定。
+           */
+          static bool selfpin = true;
+          module_param(selfpin, bool, 0444);
+          MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (debug)");
+          
+          static int guard_pids[AF_MAX_GUARD];
+          static int guard_pid_cnt;
+          module_param_array(guard_pids, int, &guard_pid_cnt, 0644);
+          MODULE_PARM_DESC(guard_pids, "pids that cannot be killed");
+          
+          static struct kretprobe kr_delmod;
+          static struct kretprobe kr_kill;
+          static unsigned long denied_rmmod;
+          static unsigned long denied_kill;
+          
+          /* ---------------- 拦 rmmod ---------------- */
+          
+          static int delmod_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+          {
+          	regs_return_value(regs) = -EPERM;
+          	denied_rmmod++;
+          	pr_info_ratelimited("antiformat: delete_module denied (total %lu)\n",
+          			    denied_rmmod);
+          	return 0;
+          }
+          
+          /* ---------------- 拦 kill ---------------- */
+          
+          /*
+           * __arm64_sys_kill(const struct pt_regs *regs)
+           *   x0 -> 内核栈上的 pt_regs，其中 regs[0] = pid, regs[1] = sig
+           * 只处理正 pid（单进程），进程组/全杀不在名单里。
+           */
+          static int kill_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+          {
+          	struct pt_regs *uregs;
+          	long pid;
+          	int i;
+          
+          	if (copy_from_kernel_nofault(&uregs, (void *)regs->regs[0], sizeof(uregs)))
+          		return 0;
+          	if (!uregs)
+          		return 0;
+          	if (copy_from_kernel_nofault(&pid, &uregs->regs[0], sizeof(pid)))
+          		return 0;
+          	if (pid <= 0)
+          		return 0;
+          
+          	for (i = 0; i < guard_pid_cnt && i < AF_MAX_GUARD; i++) {
+          		if (pid == (long)guard_pids[i]) {
+          			*(long *)ri->data = pid;
+          			return 1;	/* 跟踪，进入 handler */
+          		}
+          	}
+          	return 0;			/* 不跟踪 */
+          }
+          
+          static int kill_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+          {
+          	regs_return_value(regs) = -EPERM;
+          	denied_kill++;
+          	pr_info_ratelimited("antiformat: kill(%ld) denied (total %lu)\n",
+          			    *(long *)ri->data, denied_kill);
+          	return 0;
+          }
+          
+          /* ---------------- init / exit ---------------- */
+          
+          static int __init af_init(void)
+          {
+          	int ret;
+          
+          	/* 自引用：refcnt 永不归零，rmmod 必然 EBUSY。调试时 selfpin=0 跳过 */
+          	if (selfpin) {
+          		if (!try_module_get(THIS_MODULE)) {
+          			pr_err("antiformat: try_module_get failed\n");
+          			return -EINVAL;
+          		}
+          	}
+          
+          	kr_delmod.kp.symbol_name = "__arm64_sys_delete_module";
+          	kr_delmod.handler = delmod_ret;
+          	kr_delmod.maxactive = 8;
+          	ret = register_kretprobe(&kr_delmod);
+          	if (ret) {
+          		pr_err("antiformat: hook delete_module failed: %d\n", ret);
+          		module_put(THIS_MODULE);
+          		return ret;
+          	}
+          
+          	kr_kill.kp.symbol_name = "__arm64_sys_kill";
+          	kr_kill.entry_handler = kill_entry;
+          	kr_kill.handler = kill_ret;
+          	kr_kill.data_size = sizeof(long);
+          	kr_kill.maxactive = 64;
+          	ret = register_kretprobe(&kr_kill);
+          	if (ret) {
+          		/* kill 拦截失败不影响自引用和 rmmod 拦截，继续 */
+          		pr_warn("antiformat: hook kill failed: %d (rmmod guard still on)\n", ret);
+          	}
+          
+          	pr_info("antiformat: kmod armed, selfpin=%d refcnt=%d, guard_pids=%d\n",
+          		selfpin, module_refcount(THIS_MODULE), guard_pid_cnt);
+          	return 0;
+          }
+          
+          static void __exit af_exit(void)
+          {
+          	unregister_kretprobe(&kr_kill);
+          	unregister_kretprobe(&kr_delmod);
+          	pr_info("antiformat: kmod exit, denied rmmod=%lu kill=%lu\n",
+          		denied_rmmod, denied_kill);
+          }
+          
+          module_init(af_init);
+          module_exit(af_exit);
+          AFEOF
+          echo 'obj-m += af_guard_kmod.o' > "$WORKDIR/antiformat_kmod/Kbuild"
+          export PATH="$WORKDIR/kernel_workspace/clang18/bin:$PATH"
+          export PATH="$WORKDIR/kernel_workspace/build-tools/bin:$PATH"
+          cd "$WORKDIR/kernel_workspace/common"
+          KR="6.6.89-android15-8-g7e1f3c083cc6-abogki467167594-4k"
+          if [ "$(cat out/include/config/kernel.release)" != "$KR" ]; then
+            echo "!! kernel.release 与设备不符：$(cat out/include/config/kernel.release)"; exit 1
+          fi
+          make -j$(nproc) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            CC="clang" LD="ld.lld" HOSTLD=ld.lld O=out \
+            M="$WORKDIR/antiformat_kmod" modules
+          cp "$WORKDIR/antiformat_kmod/af_guard_kmod.ko" "$WORKDIR/"
+          echo "=== 产物信息 ==="
+          modinfo "$WORKDIR/af_guard_kmod.ko" | grep -E "vermagic|version|depends|description"
+          ls -l "$WORKDIR/af_guard_kmod.ko"
+      - name: 上传 antiformat 内核模块
+        uses: actions/upload-artifact@v7
+        with:
+          name: af_guard_kmod
+          path: ${{ github.workspace }}/af_guard_kmod.ko
+          archive: false
 
       - name: 保存新的 ccache 缓存
         if: inputs.ccache_update || steps.ccache-restore.outputs.cache-hit != 'true'
