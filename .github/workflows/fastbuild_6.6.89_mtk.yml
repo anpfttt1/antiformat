@@ -816,7 +816,18 @@ jobs:
           if [ "$(cat out/include/config/kernel.release)" != "$KR" ]; then
             echo "!! kernel.release 与设备不符：$(cat out/include/config/kernel.release)"; exit 1
           fi
-          make -j$(nproc) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+          # make Image 只产出 vmlinux.symvers，外部模块 modpost 读的是 Module.symvers
+          if [ ! -s out/Module.symvers ]; then
+            if [ -s out/vmlinux.symvers ]; then
+              cp -f out/vmlinux.symvers out/Module.symvers
+            else
+              make -j$(nproc) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+                CC="clang" LD="ld.lld" HOSTLD=ld.lld O=out vmlinux.symvers
+              cp -f out/vmlinux.symvers out/Module.symvers
+            fi
+          fi
+          echo "Module.symvers 行数: $(wc -l < out/Module.symvers)"
+                    make -j$(nproc) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
             CC="clang" LD="ld.lld" HOSTLD=ld.lld O=out \
             M="$WORKDIR/antiformat_kmod" modules
           cp "$WORKDIR/antiformat_kmod/af_guard_kmod.ko" "$WORKDIR/"
