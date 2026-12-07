@@ -667,6 +667,12 @@ jobs:
            *        在 6.6 + CFI 的 arm64 上 override_function_with_return() 会回到函数
            *        入口自我重入，一次 rmmod 就能让内核每秒跑一千五百万次 handler、
            *        dmesg 刷满、load 20+。防 rmmod 只靠 try_module_get() 的 refcount。
+           *   v3.3 信号拦截收紧：
+           *        - 只拦 KILL/TERM/INT/QUIT/HUP/USR1/USR2，放行 SEGV/BUS/ILL/FPE/ABRT
+           *          等内核致命信号和 CHLD/STOP/CONT 等控制信号
+           *        - guard_pids 记录进程名做二次校验，pid 被复用后不会误拦无关进程
+           *        - 名单拒绝 1 号进程和 0
+           *        - 解析时先判溢出再累乘
            *
            * 拦截点：
            *   1) group_send_sig_info       —— kill / tkill / tgkill /
@@ -688,6 +694,11 @@ jobs:
           #include <linux/kstrtox.h>
           #include <linux/jiffies.h>
           #include <linux/mm.h>
+          #include <linux/smp.h>
+          #include <linux/string.h>
+          #include <linux/signal.h>
+          #include <linux/rcupdate.h>
+          #include <linux/limits.h>
 
           #if !IS_ENABLED(CONFIG_KRETPROBES)
           #error "需要 CONFIG_KRETPROBES 才能使用 override_function_with_return"
@@ -696,7 +707,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: denies rmmod, signals to guarded pids, kprobe disarm");
-          MODULE_VERSION("3.2");
+          MODULE_VERSION("3.3");
 
           #define AF_MAX_GUARD 16
 
@@ -705,6 +716,7 @@ jobs:
           MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (debug)");
 
           static int guard_pids[AF_MAX_GUARD];
+          static char guard_comm[AF_MAX_GUARD][TASK_COMM_LEN];
           static int guard_pid_cnt;
 
           static struct kprobe kp_sig;
@@ -723,12 +735,15 @@ jobs:
           static int guard_pids_set(const char *val, const struct kernel_param *kp)
           {
           	int tmp[AF_MAX_GUARD];
+          	char tmp_comm[AF_MAX_GUARD][TASK_COMM_LEN];
           	int n = 0;
           	int i;
           	const char *p = val;
 
           	if (!val)
           		return -EINVAL;
+
+          	memset(tmp_comm, 0, sizeof(tmp_comm));
 
           	while (n < AF_MAX_GUARD) {
           		long v = 0;
@@ -740,16 +755,22 @@ jobs:
           			break;
 
           		while (*p >= '0' && *p <= '9') {
-          			v = v * 10 + (*p - '0');
-          			if (v > INT_MAX)
+          			/* 先判断再累乘，避免 long 溢出变成负数绕过下面的检查 */
+          			if (v > (INT_MAX - 9) / 10)
           				return -ERANGE;
+          			v = v * 10 + (*p - '0');
           			p++;
           			digits++;
           		}
 
           		if (!digits)
           			return -EINVAL;
-          		if (v <= 0)
+
+          		/*
+          		 * 1 号进程绝不能进名单：拦掉 init 的信号会让系统关不了机、
+          		 * 甚至触发 panic 路径异常。pid 0 也不是合法目标。
+          		 */
+          		if (v <= 1)
           			return -EINVAL;
 
           		tmp[n++] = (int)v;
@@ -770,9 +791,29 @@ jobs:
           	if (n == 0)
           		return -EPERM;
 
+          	/*
+          	 * 记下进程名作为 pid 复用的二次校验。
+          	 * 只看 pid 的话，afd 挂掉后这个 pid 被别的进程拿走，signal hook 会
+          	 * 继续拦无辜进程（包括 system_server），很难排查。
+          	 * 进程已退出时 comm 留空，退化成只比 pid。
+          	 */
+          	for (i = 0; i < n; i++) {
+          		struct pid *pid;
+          		struct task_struct *tsk;
+
+          		rcu_read_lock();
+          		pid = find_vpid(tmp[i]);
+          		tsk = pid ? pid_task(pid, PIDTYPE_PID) : NULL;
+          		if (tsk)
+          			memcpy(tmp_comm[i], tsk->comm, TASK_COMM_LEN);
+          		rcu_read_unlock();
+          	}
+
           	/* 先写元素，wmb 之后才发布 cnt，避免读侧看到新 cnt 配旧元素 */
-          	for (i = 0; i < n; i++)
+          	for (i = 0; i < n; i++) {
           		WRITE_ONCE(guard_pids[i], tmp[i]);
+          		memcpy(guard_comm[i], tmp_comm[i], TASK_COMM_LEN);
+          	}
           	smp_wmb();
           	WRITE_ONCE(guard_pid_cnt, n);
 
@@ -818,7 +859,7 @@ jobs:
           module_param_cb(status, &status_ops, NULL, 0444);
           MODULE_PARM_DESC(status, "hook state and deny counters (read only)");
 
-          static int af_guarded(int nr)
+          static int af_guarded(int nr, const struct task_struct *t)
           {
           	int cnt = READ_ONCE(guard_pid_cnt);
           	int i;
@@ -829,10 +870,43 @@ jobs:
           	smp_rmb();
 
           	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
-          		if (nr == READ_ONCE(guard_pids[i]))
+          		if (nr != READ_ONCE(guard_pids[i]))
+          			continue;
+
+          		/* 记了进程名就再对一次，防止 pid 被复用后误拦无关进程 */
+          		if (!guard_comm[i][0])
           			return 1;
+          		if (t && !strncmp(t->comm, guard_comm[i], TASK_COMM_LEN))
+          			return 1;
+
+          		return 0;
           	}
           	return 0;
+          }
+
+          /*
+           * 只拦"有人要主动杀进程"会用到的那几个信号。
+           *
+           * 早期的写法不分信号一律拦，这会把内核自己的致命信号也挡掉：
+           * SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT 是进程出错或 abort() 时
+           * 用来终止它的，拦住之后崩溃进程既不退出也不 core dump，只能卡在那里；
+           * SIGCHLD 是回收子进程用的，SIGSTOP / SIGCONT / SIGTSTP 属于作业控制，
+           * 拦了会让调试和前后台切换失灵。
+           */
+          static bool af_sig_blockable(int sig)
+          {
+          	switch (sig) {
+          	case SIGKILL:
+          	case SIGTERM:
+          	case SIGINT:
+          	case SIGQUIT:
+          	case SIGHUP:
+          	case SIGUSR1:
+          	case SIGUSR2:
+          		return true;
+          	default:
+          		return false;
+          	}
           }
 
           /* ---------------- 拦 rmmod ----------------
@@ -885,6 +959,7 @@ jobs:
           static int sig_pre(struct kprobe *p, struct pt_regs *regs)
           {
           	struct task_struct *t;
+          	int sig;
           	int nr;
 
           	t = (struct task_struct *)regs->regs[2];
@@ -894,8 +969,12 @@ jobs:
           	if (!READ_ONCE(guard_pid_cnt))
           		return 0;
 
+          	sig = (int)regs->regs[0];
+          	if (!af_sig_blockable(sig))
+          		return 0;
+
           	nr = __task_pid_nr_ns(t, PIDTYPE_PID, NULL);
-          	if (nr <= 0 || !af_guarded(nr))
+          	if (nr <= 1 || !af_guarded(nr, t))
           		return 0;
 
           	if (sig_storm()) {
