@@ -663,12 +663,16 @@ jobs:
            *        - 名单读写加 smp_wmb/smp_rmb，弱内存序下不会读到半更新
            *        - hook disable_kprobes，挡住 debugfs 里的 kprobes/enabled 一键关闭
            *        - 新增 status 只读参数，能确认各 hook 是否真的挂上
+           *   v3.2 删掉 __arm64_sys_delete_module 的 kprobe：
+           *        在 6.6 + CFI 的 arm64 上 override_function_with_return() 会回到函数
+           *        入口自我重入，一次 rmmod 就能让内核每秒跑一千五百万次 handler、
+           *        dmesg 刷满、load 20+。防 rmmod 只靠 try_module_get() 的 refcount。
            *
            * 拦截点：
-           *   1) __arm64_sys_delete_module —— rmmod
-           *   2) group_send_sig_info       —— kill / tkill / tgkill /
+           *   1) group_send_sig_info       —— kill / tkill / tgkill /
            *                                   pidfd_send_signal / kill(-1) / kill(pgrp)
-           *   3) disable_kprobes           —— debugfs kprobes/enabled 写 0
+           *   2) disable_kprobes           —— debugfs kprobes/enabled 写 0
+           *   rmmod 由模块引用计数拦住，不挂 kprobe。
            */
 
           #include <linux/module.h>
@@ -682,6 +686,7 @@ jobs:
           #include <linux/pid.h>
           #include <linux/atomic.h>
           #include <linux/kstrtox.h>
+          #include <linux/jiffies.h>
           #include <linux/mm.h>
 
           #if !IS_ENABLED(CONFIG_KRETPROBES)
@@ -691,7 +696,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: denies rmmod, signals to guarded pids, kprobe disarm");
-          MODULE_VERSION("3.1");
+          MODULE_VERSION("3.2");
 
           #define AF_MAX_GUARD 16
 
@@ -702,13 +707,10 @@ jobs:
           static int guard_pids[AF_MAX_GUARD];
           static int guard_pid_cnt;
 
-          static struct kprobe kp_delmod;
           static struct kprobe kp_sig;
           static struct kprobe kp_nokp;
-          static bool delmod_ok;
           static bool sig_ok;
           static bool nokp_ok;
-          static unsigned long denied_rmmod;
           static unsigned long denied_sig;
           static unsigned long denied_nokp;
 
@@ -803,10 +805,11 @@ jobs:
           static int status_get(char *buf, const struct kernel_param *kp)
           {
           	return scnprintf(buf, PAGE_SIZE,
-          			 "delmod_hook=%d sig_hook=%d nokp_hook=%d guard_cnt=%d "
-          			 "denied_rmmod=%lu denied_sig=%lu denied_nokp=%lu\n",
-          			 delmod_ok, sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt),
-          			 denied_rmmod, denied_sig, denied_nokp);
+          			 "selfpin=%d refcnt=%d sig_hook=%d nokp_hook=%d guard_cnt=%d "
+          			 "denied_sig=%lu denied_nokp=%lu\n",
+          			 selfpin, module_refcount(THIS_MODULE),
+          			 sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt),
+          			 denied_sig, denied_nokp);
           }
 
           static const struct kernel_param_ops status_ops = {
@@ -832,19 +835,44 @@ jobs:
           	return 0;
           }
 
-          /* ---------------- 拦 rmmod ---------------- */
-
-          static int delmod_pre(struct kprobe *p, struct pt_regs *regs)
-          {
-          	regs->regs[0] = (unsigned long)(long)-EPERM;
-          	override_function_with_return(regs);
-          	denied_rmmod++;
-          	pr_info_ratelimited("antiformat: delete_module denied (total %lu)\n",
-          			    denied_rmmod);
-          	return 1;
-          }
+          /* ---------------- 拦 rmmod ----------------
+           *
+           * 这里曾经挂了一个 __arm64_sys_delete_module 的 kprobe，pre_handler 里改
+           * x0=-EPERM 再 override_function_with_return()，实测会把整机拖死：
+           * 单次 rmmod 之后 denied_rmmod 每秒涨一千五百万，rmmod 进程永远停在 R 态，
+           * kill -9 无效，dmesg 被刷满，load 冲到 20。
+           *
+           * 说明在 6.6 + CFI 的 arm64 上，override 之后控制流又回到了函数入口，
+           * BRK 反复触发 —— 也就是在自己 hook 自己。
+           *
+           * 但这条 hook 本来就是多余的：selfpin 用 try_module_get() 把 refcnt 顶到 1，
+           * 内核 delete_module() 自己就会返回 -EBUSY（"Module in use"），
+           * 不需要任何 hook 介入。Android 内核也没开 CONFIG_MODULE_FORCE_UNLOAD，
+           * rmmod -f 同样过不去。所以直接删掉，只留引用计数。
+           */
 
           /* ---------------- 拦信号 ---------------- */
+
+          /*
+           * 防雪崩闸门。
+           *
+           * override_function_with_return() 在 6.6 + CFI 的 arm64 上可能把控制流送回
+           * 函数入口自我重入 —— rmmod 那条 hook 就是这么把整机拖死的（每秒
+           * 1500 万次 handler、load 20）。信号这条路用的是同一手法，所以先加一道闸：
+           * 一秒内命中超过 5 万次，说明不是正常投递而是在自旋，立刻停止拦截、
+           * 交给内核自己走完。宁可漏掉一次投递，也不能把系统挂死。
+           */
+          static atomic_t sig_hits = ATOMIC_INIT(0);
+          static unsigned long sig_hits_ts;
+
+          static bool sig_storm(void)
+          {
+          	if (time_after(jiffies, READ_ONCE(sig_hits_ts) + HZ)) {
+          		WRITE_ONCE(sig_hits_ts, jiffies);
+          		atomic_set(&sig_hits, 0);
+          	}
+          	return atomic_inc_return(&sig_hits) > 50000;
+          }
 
           /*
            * int group_send_sig_info(int sig, struct kernel_siginfo *info,
@@ -869,6 +897,12 @@ jobs:
           	nr = __task_pid_nr_ns(t, PIDTYPE_PID, NULL);
           	if (nr <= 0 || !af_guarded(nr))
           		return 0;
+
+          	if (sig_storm()) {
+          		pr_warn_ratelimited("antiformat: sig hook storm on cpu%d, released\n",
+          				    raw_smp_processor_id());
+          		return 0;
+          	}
 
           	regs->regs[0] = (unsigned long)(long)-EPERM;
           	override_function_with_return(regs);
@@ -902,21 +936,14 @@ jobs:
           	int ret;
 
           	if (selfpin) {
+          		/*
+          		 * 只提引用计数，不挂 kprobe。refcnt > 0 时内核 delete_module()
+          		 * 自己就返回 -EBUSY，比 hook 稳得多，也没有重入风险。
+          		 */
           		if (!try_module_get(THIS_MODULE)) {
           			pr_err("antiformat: try_module_get failed\n");
           			return -EINVAL;
           		}
-
-          		/* selfpin=0 时故意不挂 rmmod hook，留一条可卸载的调试路径 */
-          		kp_delmod.symbol_name = "__arm64_sys_delete_module";
-          		kp_delmod.pre_handler = delmod_pre;
-          		ret = register_kprobe(&kp_delmod);
-          		if (ret) {
-          			pr_err("antiformat: hook delete_module failed: %d\n", ret);
-          			module_put(THIS_MODULE);
-          			return ret;
-          		}
-          		delmod_ok = true;
           	}
 
           	kp_sig.symbol_name = "group_send_sig_info";
@@ -937,9 +964,9 @@ jobs:
           	else
           		nokp_ok = true;
 
-          	pr_info("antiformat: armed selfpin=%d refcnt=%d delmod=%d sig=%d nokp=%d guard=%d\n",
+          	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d guard=%d\n",
           		selfpin, module_refcount(THIS_MODULE),
-          		delmod_ok, sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt));
+          		sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt));
           	return 0;
           }
 
@@ -949,10 +976,8 @@ jobs:
           		unregister_kprobe(&kp_nokp);
           	if (sig_ok)
           		unregister_kprobe(&kp_sig);
-          	if (delmod_ok)
-          		unregister_kprobe(&kp_delmod);
-          	pr_info("antiformat: kmod exit, denied rmmod=%lu sig=%lu nokp=%lu\n",
-          		denied_rmmod, denied_sig, denied_nokp);
+          	pr_info("antiformat: kmod exit, denied sig=%lu nokp=%lu\n",
+          		denied_sig, denied_nokp);
           }
 
           module_init(af_init);
