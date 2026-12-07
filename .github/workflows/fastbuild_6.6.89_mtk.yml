@@ -795,6 +795,47 @@ jobs:
           	}
           }
 
+          /*
+           * 名单里是否还有活着的 afd。
+           *
+           * 判据是"这个进程当前跑的可执行文件 inode == 本模块的 afd inode"，
+           * 而不是比较进程名：名字可以改，inode 改不了。
+           *
+           * 用途是给写权限兜底。afd 的 stop 是客户端进程去清名单的（那时守护
+           * 已经退出），如果一律按"名单里还有活人"来拒，stop 会在这一步静默失败，
+           * 后面杀探针又被 ko 拦回去。所以把判据收窄成"还活着的 afd"：
+           *   - 守护活着 -> 外部改写一律拒绝（攻击者挡在这里）
+           *   - 守护已死、只剩探针 -> 放行，让 stop / 部署脚本能正常收尾
+           * 攻击者想清名单，必须先真正杀死 afd，而那一关被 signal hook 守着。
+           */
+          static bool has_live_afd(void)
+          {
+          	int cnt = READ_ONCE(guard_pid_cnt);
+          	int i;
+
+          	if (!READ_ONCE(afd_inode))
+          		return true;	/* 没法判断时保守拒绝 */
+
+          	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
+          		struct task_struct *t = NULL;
+          		struct pid *pid;
+          		bool hit = false;
+
+          		rcu_read_lock();
+          		pid = find_vpid(READ_ONCE(guard_pids[i]));
+          		if (pid)
+          			t = pid_task(pid, PIDTYPE_PID);
+          		if (t && t->mm && t->mm->exe_file &&
+          		    t->mm->exe_file->f_inode == READ_ONCE(afd_inode))
+          			hit = true;
+          		rcu_read_unlock();
+
+          		if (hit)
+          			return true;
+          	}
+          	return false;
+          }
+
           static bool guard_write_allowed(void)
           {
           	int cnt = READ_ONCE(guard_pid_cnt);
@@ -816,25 +857,8 @@ jobs:
           			return true;
           	}
 
-          	/* 名单里还有活人就不许外人改 */
-          	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
-          		struct task_struct *t = NULL;
-          		struct pid *pid;
-
-          		rcu_read_lock();
-          		pid = find_vpid(READ_ONCE(guard_pids[i]));
-          		if (pid)
-          			t = pid_task(pid, PIDTYPE_PID);
-          		if (t && (!guard_comm[i][0] ||
-          			  !strncmp(t->comm, guard_comm[i], TASK_COMM_LEN))) {
-          			rcu_read_unlock();
-          			return false;
-          		}
-          		rcu_read_unlock();
-          	}
-
-          	/* 名单已全灭，交给新的守卫 */
-          	return true;
+          	/* 守护还活着就不许外人动名单；守护没了，交给 stop / 运维脚本收尾 */
+          	return !has_live_afd();
           }
 
           /*
