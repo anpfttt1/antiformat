@@ -834,9 +834,13 @@ jobs:
           echo 'obj-m += af_guard_kmod.o' > drivers/af_guard/Makefile
           grep -q "af_guard" drivers/Makefile || echo 'obj-m += af_guard/' >> drivers/Makefile
           tail -3 drivers/Makefile
-          make -j$(nproc) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-               CC="ccache clang" LD="ld.lld" HOSTLD=ld.lld O=out \
+          # Image 先备份，编完 ko 还原，确保 AK3 打进去的是原来那份
+          cp -f out/arch/arm64/boot/Image out/arch/arm64/boot/Image.prebuild
+          # 复用与 Image 完全相同的 wrapper，避免 .cmd 失效导致整树重编
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
                KCFLAGS+=-O2 KCFLAGS+=-Wno-error modules
+          cp -f out/arch/arm64/boot/Image.prebuild out/arch/arm64/boot/Image
           cp out/drivers/af_guard/af_guard_kmod.ko "$WORKDIR/"
           echo "=== 产物信息 ==="
           modinfo "$WORKDIR/af_guard_kmod.ko" | grep -E "vermagic|version|depends|description"
