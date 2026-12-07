@@ -702,7 +702,25 @@ jobs:
            *        两种形态。3 参数时 x2 是用户指针（必然 > 0xffff），4 参数时 x2 是
            *        cmd（小整数）。所以 regs[2] <= 0xffff 就是 4 参数形态，否则 3 参数。
            *
-           * route_mask 可以按位关掉任意一路（0x3f = 全开），排查误伤时用。
+           * route_mask 可以按位关掉任意一路（0xff = 全开），排查误伤时用。
+           *
+           *   v3.9 钩子存活自检：
+           *
+           *        拆我们钩子只有四种手法，但不需要为每种各写一套检测：
+           *          unregister_kprobe / rmmod      -> kp->addr 变 NULL
+           *          探针被置 GONE / DISABLED       -> flags 位亮
+           *          echo 0 > kprobes/enabled       -> 目标函数入口写回原指令
+           *          直接改指令 / ftrace 还原       -> 同上
+           *        所以每轮只读两样东西：自己的 struct kprobe，和 addr 处那 4 字节。
+           *        注册成功后采一次快照，之后只跟快照比，不写死 BRK 常量。
+           *        十一个探针一轮 < 1us，100ms 跑一次，CPU 占用在噪声以下。
+           *
+           *        armed==0 或 bypass!=0 时整轮跳过：开机阶段探针在逐个注册，
+           *        这时候判会把"还没挂上"当成攻击；卸载流程会故意摘钩子，同理。
+           *        连续 3 轮异常才动作，ftrace 动态打点这类短暂改动不会误伤。
+           *
+           *        tamper_action: 0=panic(默认) 1=freeze 2=rearm
+           *        2 只把被摘的钩子重新挂回去，不杀内核，用于排查阶段。
            */
 
           #include <linux/module.h>
@@ -726,6 +744,8 @@ jobs:
           #include <linux/fs.h>
           #include <linux/dcache.h>
           #include <linux/uaccess.h>
+          #include <linux/workqueue.h>
+          #include <linux/irqflags.h>
 
           #if !IS_ENABLED(CONFIG_KRETPROBES)
           #error "需要 CONFIG_KRETPROBES 才能使用 override_function_with_return"
@@ -734,7 +754,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.8");
+          MODULE_VERSION("3.9");
 
           #define AF_MAX_GUARD 16
 
@@ -1053,14 +1073,17 @@ jobs:
           	return scnprintf(buf, PAGE_SIZE,
           			 "selfpin=%d refcnt=%d sig_hook=%d nokp_hook=%d guard_cnt=%d "
           			 "denied_sig=%ld denied_nokp=%ld route=0x%x "
-          			 "bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d bypass=%u\n",
+          			 "bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d "
+          			 "armed=%u tamper_action=%u tamper=%ld bypass=%u\n",
           			 selfpin, module_refcount(THIS_MODULE),
           			 sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt),
           			 atomic_long_read(&denied_sig),
           			 atomic_long_read(&denied_nokp),
           			 READ_ONCE(route_mask),
           			 bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
-          			 unl_ok, rmd_ok, rna_ok, rn2_ok, READ_ONCE(bypass));
+          			 unl_ok, rmd_ok, rna_ok, rn2_ok,
+          			 READ_ONCE(armed), READ_ONCE(tamper_action),
+          			 atomic_long_read(&tamper_hits), READ_ONCE(bypass));
           }
 
           static const struct kernel_param_ops status_ops = {
@@ -1679,6 +1702,206 @@ jobs:
           static struct kprobe kp_rna;
           static struct kprobe kp_rn2;
 
+          /* ================= 钩子存活自检 ================= */
+
+          /*
+           * 成本拆开看：
+           *   L0  十一次 kp->addr / kp->flags 读，全是自己模块内存，几十 ns
+           *   L1  十一次 copy_from_kernel_nofault 读 4 字节，逐个和快照比，几百 ns
+           * 全程不取 kprobe_mutex、不遍历 kprobe 全局链表、不调 kallsyms_lookup_name，
+           * 所以在 workqueue 里 100ms 跑一次也不会被任何路径阻塞。
+           *
+           * 为什么不查 /sys/kernel/debug/kprobes/enabled：那个文件本身就能被写，
+           * 查它等于问攻击者"你动手了吗"。查指令字节才是问内核要事实。
+           */
+
+          static struct kprobe *const af_hook_tab[] = {
+          	&kp_sig, &kp_nokp,
+          	&kp_bio, &kp_bwr, &kp_bfa, &kp_bpf, &kp_sfl,
+          	&kp_unl, &kp_rmd, &kp_rna, &kp_rn2,
+          };
+
+          static u32 af_snap[ARRAY_SIZE(af_hook_tab)];
+          static bool af_snap_ok[ARRAY_SIZE(af_hook_tab)];
+          static int af_bad_rounds;
+          static bool af_stopping;
+          static uint armed;
+          static uint tamper_action;
+          static atomic_long_t tamper_hits = ATOMIC_LONG_INIT(0);
+          static struct delayed_work af_chk;
+
+          module_param(tamper_action, uint, 0444);
+          MODULE_PARM_DESC(tamper_action, "on hook tamper: 0=panic 1=freeze 2=rearm");
+
+          static bool af_hook_alive(int i)
+          {
+          	struct kprobe *p = af_hook_tab[i];
+          	u32 cur;
+
+          	/* 本来就没挂上的（注册失败）不参与判定，避免把缺路当攻击 */
+          	if (!af_snap_ok[i])
+          		return true;
+          	if (!READ_ONCE(p->addr))
+          		return false;
+          	if (READ_ONCE(p->flags) & (KPROBE_FLAG_DISABLED | KPROBE_FLAG_GONE))
+          		return false;
+          	if (copy_from_kernel_nofault(&cur, (void *)p->addr, sizeof(cur)))
+          		return false;
+
+          	return cur == af_snap[i];
+          }
+
+          static void af_snapshot(void)
+          {
+          	int i;
+
+          	for (i = 0; i < ARRAY_SIZE(af_hook_tab); i++) {
+          		struct kprobe *p = af_hook_tab[i];
+
+          		af_snap_ok[i] = false;
+          		if (!READ_ONCE(p->addr))
+          			continue;
+          		if (copy_from_kernel_nofault(&af_snap[i], (void *)p->addr,
+          					     sizeof(af_snap[i])))
+          			continue;
+          		af_snap_ok[i] = true;
+          	}
+          }
+
+          static void af_rearm(void)
+          {
+          	int i;
+
+          	for (i = 0; i < ARRAY_SIZE(af_hook_tab); i++) {
+          		struct kprobe *p = af_hook_tab[i];
+          		int ret;
+
+          		if (af_hook_alive(i))
+          			continue;
+          		if (!p->symbol_name || !p->pre_handler)
+          			continue;
+
+          		/*
+          		 * unregister_kprobe 只把 addr 置 NULL，symbol_name 和
+          		 * pre_handler 原样保留，所以可以直接重挂，不用重填。
+          		 */
+          		p->addr = NULL;
+          		p->flags = 0;
+          		ret = register_kprobe(p);
+          		if (ret) {
+          			pr_err("antiformat: rearm %s failed: %d\n",
+          			       p->symbol_name, ret);
+          			continue;
+          		}
+          		if (copy_from_kernel_nofault(&af_snap[i], (void *)p->addr,
+          					     sizeof(af_snap[i]))) {
+          			af_snap_ok[i] = false;
+          			continue;
+          		}
+          		af_snap_ok[i] = true;
+          		pr_warn("antiformat: rearm %s ok\n", p->symbol_name);
+          	}
+          }
+
+          static void af_act(void)
+          {
+          	uint action = READ_ONCE(tamper_action);
+
+          	atomic_long_inc(&tamper_hits);
+
+          	if (action == 2) {
+          		pr_err("antiformat: hooks tampered, rearming (total %ld)\n",
+          		       atomic_long_read(&tamper_hits));
+          		af_rearm();
+          		return;
+          	}
+
+          	if (action == 1) {
+          		/*
+          		 * freeze：关中断后死循环，把当前核停摆。
+          		 * 不重启，对方等开机脚本的算盘落空；代价是 UI 基本卡死，
+          		 * 只能长按电源。开了 hardlockup panic 的机器最终仍会重启。
+          		 */
+          		pr_err("antiformat: hooks tampered, freezing cpu%d\n",
+          		       raw_smp_processor_id());
+          		local_irq_disable();
+          		for (;;)
+          			barrier();
+          	}
+
+          	panic("antiformat: kprobe hooks removed (route=0x%x)\n",
+          	      READ_ONCE(route_mask));
+          }
+
+          static void af_check_work(struct work_struct *w)
+          {
+          	int i, bad = 0;
+
+          	if (READ_ONCE(af_stopping))
+          		return;
+
+          	if (!READ_ONCE(armed) || READ_ONCE(bypass))
+          		goto resched;
+
+          	for (i = 0; i < ARRAY_SIZE(af_hook_tab); i++) {
+          		if (!af_hook_alive(i)) {
+          			bad++;
+          			pr_warn_ratelimited("antiformat: hook %s not alive\n",
+          					    af_hook_tab[i]->symbol_name);
+          		}
+          	}
+
+          	if (bad) {
+          		/* 连跑 3 轮（约 300ms）都异常才动手，单轮抖动不动手 */
+          		if (++af_bad_rounds >= 3)
+          			af_act();
+          	} else {
+          		af_bad_rounds = 0;
+          	}
+
+          resched:
+          	if (!READ_ONCE(af_stopping))
+          		schedule_delayed_work(&af_chk,
+          				      msecs_to_jiffies(READ_ONCE(armed) ? 100 : 500));
+          }
+
+          /*
+           * armed：afd 面板后端跑通、探针全部到位之后才置 1。
+           * 不给运行期乱写：只有 afd 或名单里的进程能置，判据复用 guard_write_allowed。
+           */
+          static int armed_get(char *buf, const struct kernel_param *kp)
+          {
+          	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(armed));
+          }
+
+          static int armed_set(const char *val, const struct kernel_param *kp)
+          {
+          	unsigned int v;
+          	int ret;
+
+          	ret = kstrtouint(val, 0, &v);
+          	if (ret)
+          		return ret;
+
+          	if (v && !guard_write_allowed()) {
+          		pr_warn_ratelimited("antiformat: armed write denied for pid %d\n",
+          				    current->pid);
+          		return -EPERM;
+          	}
+
+          	af_bad_rounds = 0;
+          	WRITE_ONCE(armed, v ? 1u : 0u);
+          	pr_info("antiformat: armed=%u\n", v ? 1u : 0u);
+          	return 0;
+          }
+
+          static const struct kernel_param_ops armed_ops = {
+          	.set = armed_set,
+          	.get = armed_get,
+          };
+          module_param_cb(armed, &armed_ops, NULL, 0644);
+          MODULE_PARM_DESC(armed, "1 = start tamper self-check (set by afd after boot)");
+
           /* ---------------- init / exit ---------------- */
 
           static int af_hook(const char *sym, struct kprobe *kp, kprobe_pre_handler_t fn,
@@ -1757,6 +1980,11 @@ jobs:
           	af_hook("__arm64_sys_renameat",  &kp_rna, pre_rename, "renameat",  &rna_ok);
           	af_hook("__arm64_sys_renameat2", &kp_rn2, pre_rename, "renameat2", &rn2_ok);
 
+          	/* 全部注册完再采快照，注册中途采会把"还没挂上"记成基准 */
+          	af_snapshot();
+          	INIT_DELAYED_WORK(&af_chk, af_check_work);
+          	schedule_delayed_work(&af_chk, msecs_to_jiffies(500));
+
           	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d(%s) guard=%d "
           		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d moddir=%s\n",
           		selfpin, module_refcount(THIS_MODULE),
@@ -1769,6 +1997,10 @@ jobs:
 
           static void __exit af_exit(void)
           {
+          	/* 先停自检，否则下面的 unregister 会被自己判成攻击 */
+          	WRITE_ONCE(af_stopping, true);
+          	cancel_delayed_work_sync(&af_chk);
+
           	if (rn2_ok)
           		unregister_kprobe(&kp_rn2);
           	if (rna_ok)
