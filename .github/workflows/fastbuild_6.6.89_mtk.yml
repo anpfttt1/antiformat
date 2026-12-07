@@ -674,6 +674,10 @@ jobs:
            *        - 名单拒绝 1 号进程和 0
            *        - 解析时先判溢出再累乘
            *
+           *   v3.4 加自杀放行：
+           *        current->pid == 目标 pid 时不拦，否则 afd 的 stop/restart
+           *        （kill(getpid(), SIGKILL)）会被自己的防护挡住。
+           *
            * 拦截点：
            *   1) group_send_sig_info       —— kill / tkill / tgkill /
            *                                   pidfd_send_signal / kill(-1) / kill(pgrp)
@@ -707,7 +711,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: denies rmmod, signals to guarded pids, kprobe disarm");
-          MODULE_VERSION("3.3");
+          MODULE_VERSION("3.4");
 
           #define AF_MAX_GUARD 16
 
@@ -975,6 +979,16 @@ jobs:
 
           	nr = __task_pid_nr_ns(t, PIDTYPE_PID, NULL);
           	if (nr <= 1 || !af_guarded(nr, t))
+          		return 0;
+
+          	/*
+          	 * 自己给自己发信号要放行。
+          	 * afd 的 stop / restart 就是 kill(getpid(), SIGKILL) 杀掉自己，
+          	 * 同时还会去杀 watchdog。如果把这些 pid 写进名单又一律拦，
+          	 * 控制命令本身就失效了，stop 不掉、restart 卡死。
+          	 * 只放行"发起者就是目标"这一种，别人来杀照样拦。
+          	 */
+          	if (current && current->pid == nr)
           		return 0;
 
           	if (sig_storm()) {
