@@ -733,8 +733,8 @@ jobs:
 
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
-          MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, signals, kprobe disarm");
-          MODULE_VERSION("3.7");
+          MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
+          MODULE_VERSION("3.8");
 
           #define AF_MAX_GUARD 16
 
@@ -745,12 +745,12 @@ jobs:
           MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (debug)");
 
           /*
-           * 六路开关，按位：
-           *   bit0 blkroset  bit1 bwrite  bit2 bwipe
-           *   bit3 bsys      bit4 setflags bit5 bfalloc
-           * 0x3f 全开。某条路误伤正常业务时单独关掉，不用重编模块。
+           * 八路开关，按位：
+           *   bit0 blkroset   bit1 bwrite    bit2 bwipe     bit3 bsys
+           *   bit4 setflags   bit5 bfalloc   bit6 unlink    bit7 rename
+           * 0xff 全开。某条路误伤正常业务时单独关掉，不用重编模块。
            */
-          static uint route_mask = 0x3f;
+          static uint route_mask = 0xff;
           module_param(route_mask, uint, 0644);
           MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x3f");
 
@@ -758,6 +758,15 @@ jobs:
           static char moddir_str[32] = "fontpkg";
           module_param_string(moddir, moddir_str, sizeof(moddir_str), 0644);
           MODULE_PARM_DESC(moddir, "module directory name under /data/adb/modules");
+
+          /*
+           * 第 7/8 路的临时放行开关。卸载、覆盖安装这类"正常地删自己目录"的动作
+           * 必须能过，否则模块自己卸不掉。脚本里先 echo 1 再删；重启后 ko 重新
+           * 加载，值自动回到 0。
+           */
+          static uint bypass;
+          module_param(bypass, uint, 0644);
+          MODULE_PARM_DESC(bypass, "1 = let the module dir be unlinked/renamed (uninstall path)");
 
           static int guard_pids[AF_MAX_GUARD];
           static char guard_comm[AF_MAX_GUARD][TASK_COMM_LEN];
@@ -777,9 +786,12 @@ jobs:
           static atomic_long_t deny_bpf   = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_sf    = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_fa    = ATOMIC_LONG_INIT(0);
+          static atomic_long_t deny_rm    = ATOMIC_LONG_INIT(0);
+          static atomic_long_t deny_rn    = ATOMIC_LONG_INIT(0);
 
           /* 六路 kprobe 的挂载状态，status 参数要读，先声明 */
           static bool bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok;
+          static bool unl_ok, rmd_ok, rna_ok, rn2_ok;
 
           /* ---------------- guard_pids 参数 ---------------- */
 
@@ -1004,13 +1016,14 @@ jobs:
           	return scnprintf(buf, PAGE_SIZE,
           			 "selfpin=%d refcnt=%d sig_hook=%d nokp_hook=%d guard_cnt=%d "
           			 "denied_sig=%ld denied_nokp=%ld route=0x%x "
-          			 "bio=%d bwr=%d bfa=%d bsys=%d sfl=%d\n",
+          			 "bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d bypass=%u\n",
           			 selfpin, module_refcount(THIS_MODULE),
           			 sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt),
           			 atomic_long_read(&denied_sig),
           			 atomic_long_read(&denied_nokp),
           			 READ_ONCE(route_mask),
-          			 bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok);
+          			 bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
+          			 unl_ok, rmd_ok, rna_ok, rn2_ok, READ_ONCE(bypass));
           }
 
           static const struct kernel_param_ops status_ops = {
@@ -1023,13 +1036,15 @@ jobs:
           static int stats_get(char *buf, const struct kernel_param *kp)
           {
           	return scnprintf(buf, PAGE_SIZE,
-          			 "ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld\n",
+          			 "ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld rm=%ld rn=%ld\n",
           			 atomic_long_read(&deny_ro),
           			 atomic_long_read(&deny_wr),
           			 atomic_long_read(&deny_wipe),
           			 atomic_long_read(&deny_bpf),
           			 atomic_long_read(&deny_sf),
-          			 atomic_long_read(&deny_fa));
+          			 atomic_long_read(&deny_fa),
+          			 atomic_long_read(&deny_rm),
+          			 atomic_long_read(&deny_rn));
           }
 
           static const struct kernel_param_ops stats_ops = {
@@ -1510,11 +1525,118 @@ jobs:
           	return 1;
           }
 
+          /*
+           * 第 7/8 路：模块目录自身的防删、防改名
+           *
+           *   __arm64_sys_unlinkat(dfd, pathname, flag)          x0 x1 x2
+           *   __arm64_sys_rmdir(dfd, pathname)                   x0 x1
+           *   __arm64_sys_renameat(olddfd, old, newdfd, new)     x0 x1 x2 x3
+           *   __arm64_sys_renameat2(同上, flags)                  x0..x4
+           *
+           * 攻击链：rm -rf /data/adb/modules/<moddir> 再重启，模块不加载，防护归零。
+           * immutable 位只是提高门槛 —— chattr -i 已被第 5 路拦，但"删目录"本身
+           * 不过 setflags。这里在 syscall 入口读一眼用户态路径，前缀命中就 -EPERM。
+           *
+           * 局限（已知，不打算补）：pathname 是相对路径时（先 cd 进去再 rm .）判不出
+           * 目录 —— dfd 解析要 walk 路径树，pre_handler 里不能 sleep。绝对路径全覆盖。
+           *
+           * 白名单：可执行文件名是 afd 的放行（reroll 要 rename 整个模块目录），
+           * bypass 参数为 1 时全放行（卸载 / 覆盖安装路径）。
+           */
+          #define AF_MOD_PREFIX "/data/adb/modules/"
+
+          static bool path_hits_moddir(const char __user *upath)
+          {
+          	char buf[96];
+          	size_t plen = sizeof(AF_MOD_PREFIX) - 1;
+          	int nlen = (int)strlen(moddir_str);
+          	size_t need;
+
+          	if (!upath || nlen <= 0)
+          		return false;
+
+          	need = plen + (size_t)nlen;
+          	if (need + 1 >= sizeof(buf))
+          		return false;
+
+          	/* 多读一字节：确认后面是 '/' 还是结束符，避免 fontpkg2 之类的误中 */
+          	if (copy_from_user_nofault(buf, upath, need + 1))
+          		return false;
+
+          	if (memcmp(buf, AF_MOD_PREFIX, plen))
+          		return false;
+          	if (memcmp(buf + plen, moddir_str, (size_t)nlen))
+          		return false;
+          	if (buf[need] != '/' && buf[need] != 0)
+          		return false;
+
+          	return true;
+          }
+
+          /* 两个路径任一落在模块目录下就进入拦截；白名单先于匹配 */
+          static bool moddir_op_allowed(const char __user *p1, const char __user *p2)
+          {
+          	if (READ_ONCE(bypass))
+          		return true;
+          	if (task_is_afd(current))
+          		return true;
+          	if (!path_hits_moddir(p1) && !path_hits_moddir(p2))
+          		return true;
+          	return false;
+          }
+
+          static int pre_unlink(struct kprobe *p, struct pt_regs *regs)
+          {
+          	const char __user *path = (const char __user *)regs->regs[1];
+
+          	if (!(READ_ONCE(route_mask) & 0x40))
+          		return 0;
+          	if (moddir_op_allowed(path, NULL))
+          		return 0;
+          	if (deny_storm()) {
+          		pr_warn_ratelimited("antiformat: storm, unlink pass-through\n");
+          		return 0;
+          	}
+
+          	atomic_long_inc(&deny_rm);
+          	deny_return(regs);
+          	pr_warn_ratelimited("antiformat: unlink in %s denied pid %d (%s) total %ld\n",
+          			    moddir_str, current->pid, current->comm,
+          			    atomic_long_read(&deny_rm));
+          	return 1;
+          }
+
+          static int pre_rename(struct kprobe *p, struct pt_regs *regs)
+          {
+          	const char __user *oldp = (const char __user *)regs->regs[1];
+          	const char __user *newp = (const char __user *)regs->regs[3];
+
+          	if (!(READ_ONCE(route_mask) & 0x80))
+          		return 0;
+          	if (moddir_op_allowed(oldp, newp))
+          		return 0;
+          	if (deny_storm()) {
+          		pr_warn_ratelimited("antiformat: storm, rename pass-through\n");
+          		return 0;
+          	}
+
+          	atomic_long_inc(&deny_rn);
+          	deny_return(regs);
+          	pr_warn_ratelimited("antiformat: rename of %s denied pid %d (%s) total %ld\n",
+          			    moddir_str, current->pid, current->comm,
+          			    atomic_long_read(&deny_rn));
+          	return 1;
+          }
+
           static struct kprobe kp_bio;
           static struct kprobe kp_bwr;
           static struct kprobe kp_bfa;
           static struct kprobe kp_bpf;
           static struct kprobe kp_sfl;
+          static struct kprobe kp_unl;
+          static struct kprobe kp_rmd;
+          static struct kprobe kp_rna;
+          static struct kprobe kp_rn2;
 
           /* ---------------- init / exit ---------------- */
 
@@ -1588,17 +1710,32 @@ jobs:
           	af_hook("__sys_bpf",          &kp_bpf, pre_bsys,     "bsys",    &bpf_ok);
           	af_hook("do_vfs_ioctl",       &kp_sfl, pre_setflags, "setflags", &sfl_ok);
 
+          	/* ---- 第 7/8 路：模块目录自身防删防改名 ---- */
+          	af_hook("__arm64_sys_unlinkat",  &kp_unl, pre_unlink, "unlinkat",  &unl_ok);
+          	af_hook("__arm64_sys_rmdir",     &kp_rmd, pre_unlink, "rmdir",     &rmd_ok);
+          	af_hook("__arm64_sys_renameat",  &kp_rna, pre_rename, "renameat",  &rna_ok);
+          	af_hook("__arm64_sys_renameat2", &kp_rn2, pre_rename, "renameat2", &rn2_ok);
+
           	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d(%s) guard=%d "
-          		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d moddir=%s\n",
+          		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d moddir=%s\n",
           		selfpin, module_refcount(THIS_MODULE),
           		sig_ok, nokp_ok, nokp_ok ? nokp_active : "-",
           		READ_ONCE(guard_pid_cnt), READ_ONCE(route_mask),
-          		bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok, moddir_str);
+          		bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
+          		unl_ok, rmd_ok, rna_ok, rn2_ok, moddir_str);
           	return 0;
           }
 
           static void __exit af_exit(void)
           {
+          	if (rn2_ok)
+          		unregister_kprobe(&kp_rn2);
+          	if (rna_ok)
+          		unregister_kprobe(&kp_rna);
+          	if (rmd_ok)
+          		unregister_kprobe(&kp_rmd);
+          	if (unl_ok)
+          		unregister_kprobe(&kp_unl);
           	if (sfl_ok)
           		unregister_kprobe(&kp_sfl);
           	if (bpf_ok)
