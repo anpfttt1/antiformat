@@ -652,7 +652,7 @@ jobs:
           cat > "$WORKDIR/antiformat_kmod/af_guard_kmod.c" << 'AFEOF'
           // SPDX-License-Identifier: GPL-2.0
           /*
-           * af_guard_kmod.c —— antiformat 内核态看护
+           * af_guard_kmod.c —— antiformat 内核态防护
            *
            * 变更：
            *   v2  kretprobe 改返回值 —— 假拦截：信号已投递、模块已摘除，只改了返回码。
@@ -673,26 +673,36 @@ jobs:
            *        - guard_pids 记录进程名做二次校验，pid 被复用后不会误拦无关进程
            *        - 名单拒绝 1 号进程和 0
            *        - 解析时先判溢出再累乘
+           *   v3.4 加自杀放行：current->pid == 目标 pid 时不拦。
+           *   v3.5 三处收口：guard_pids 写权限校验、nokp 候选符号轮询、sig_storm 降级。
+           *   v3.6 绕开 VFS 内部命名空间：afd 判定改读 exe_file->f_path.dentry->d_name，
+           *        不再用 kern_path（GKI 拒绝模块导入 VFS_internal_I_am_really_a_filesystem）。
            *
-           *   v3.4 加自杀放行：
-           *        current->pid == 目标 pid 时不拦，否则 afd 的 stop/restart
-           *        （kill(getpid(), SIGKILL)）会被自己的防护挡住。
+           *   v3.7 六路块设备防护并入内核态，替代 eBPF 探针：
            *
-           *   v3.5 三处收口：
-           *        - guard_pids 加写权限校验：只有本模块那份 afd（按 inode 认）、
-           *          名单内的现存进程、或名单已全灭后的接管者才能改写。
-           *          堵掉 root 一句 "echo 999998 > guard_pids" 就把名单清空的路子。
-           *        - nokp hook 改成候选符号轮询（disable_kprobes / kprobe_disarm /
-           *          unoptimize_kprobe / write_enabled_file_bool），不再一棵树吊死。
-           *        - sig_storm 触发后不再放行，而是把投递降级成 SIGCONT：
-           *          高频刷 KILL 只会让守护收到一堆无害的继续信号，杀不掉，
-           *          内核也不会因为跳过函数体而重入。
+           *        1) blkdev_ioctl      cmd==BLKROSET(0x125D) 且 *arg==0（解除只读）
+           *        2) blkdev_write_iter 无条件（裸块设备写入）
+           *        3) blkdev_ioctl      cmd∈{BLKDISCARD 0x1277, BLKSECDISCARD 0x127B,
+           *                              BLKZEROOUT 0x127F, BLKPG 0x1269}
+           *        4) __sys_bpf          cmd∈{BPF_LINK_DETACH 32, BPF_LINK_UPDATE 29}
+           *        5) do_vfs_ioctl      cmd==FS_IOC_SETFLAGS(0x40086602) 且新 flags 不含
+           *                              FS_IMMUTABLE_FL，且目标 dentry 在模块目录下
+           *        6) blkdev_fallocate  mode & (PUNCH_HOLE 0x02 | ZERO_RANGE 0x10)
            *
-           * 拦截点：
-           *   1) group_send_sig_info       —— kill / tkill / tgkill /
-           *                                   pidfd_send_signal / kill(-1) / kill(pgrp)
-           *   2) disable_kprobes 等        —— debugfs kprobes/enabled 写 0
-           *   rmmod 由模块引用计数拦住，不挂 kprobe。
+           *        与 eBPF 版本的差别是同步阻断而不是异步杀：
+           *        eBPF 的 bpf_send_signal 只是把信号投递出去，函数体照样执行完，
+           *        进程在返回用户态时才死 —— 对 BLKROSET 这种单次 ioctl 等于
+           *        「事后追责」。这里在 pre_handler 里直接 override_function_with_return()，
+           *        函数体一行都不执行，调用者当场拿到 -EPERM。
+           *        bpf_override_return 需要 ALLOW_ERROR_INJECTION 标注，这几个函数都没有，
+           *        走不通；kprobe pre_handler 改 PC 不需要那个标注。
+           *
+           *        参数位置靠 x2 判断，不做 ABI 探测：
+           *        blkdev_ioctl 有 3 参数 (bdev, cmd, arg) 和 4 参数 (bdev, mode, cmd, arg)
+           *        两种形态。3 参数时 x2 是用户指针（必然 > 0xffff），4 参数时 x2 是
+           *        cmd（小整数）。所以 regs[2] <= 0xffff 就是 4 参数形态，否则 3 参数。
+           *
+           * route_mask 可以按位关掉任意一路（0x3f = 全开），排查误伤时用。
            */
 
           #include <linux/module.h>
@@ -714,6 +724,8 @@ jobs:
           #include <linux/rcupdate.h>
           #include <linux/limits.h>
           #include <linux/fs.h>
+          #include <linux/dcache.h>
+          #include <linux/uaccess.h>
 
           #if !IS_ENABLED(CONFIG_KRETPROBES)
           #error "需要 CONFIG_KRETPROBES 才能使用 override_function_with_return"
@@ -721,14 +733,31 @@ jobs:
 
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
-          MODULE_DESCRIPTION("antiformat kernel guard: denies rmmod, signals to guarded pids, kprobe disarm");
-          MODULE_VERSION("3.5");
+          MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, signals, kprobe disarm");
+          MODULE_VERSION("3.7");
 
           #define AF_MAX_GUARD 16
+
+          /* ---------------- 参数 ------------- */
 
           static bool selfpin = true;
           module_param(selfpin, bool, 0444);
           MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (debug)");
+
+          /*
+           * 六路开关，按位：
+           *   bit0 blkroset  bit1 bwrite  bit2 bwipe
+           *   bit3 bsys      bit4 setflags bit5 bfalloc
+           * 0x3f 全开。某条路误伤正常业务时单独关掉，不用重编模块。
+           */
+          static uint route_mask = 0x3f;
+          module_param(route_mask, uint, 0644);
+          MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x3f");
+
+          /* 模块目录名，用于第 5 路判断 chattr 目标。afd 启动时可以改写。 */
+          static char moddir_str[32] = "fontpkg";
+          module_param_string(moddir, moddir_str, sizeof(moddir_str), 0644);
+          MODULE_PARM_DESC(moddir, "module directory name under /data/adb/modules");
 
           static int guard_pids[AF_MAX_GUARD];
           static char guard_comm[AF_MAX_GUARD][TASK_COMM_LEN];
@@ -741,6 +770,17 @@ jobs:
           static atomic_long_t denied_sig = ATOMIC_LONG_INIT(0);
           static atomic_long_t denied_nokp = ATOMIC_LONG_INIT(0);
 
+          /* 六路各自的命中计数 */
+          static atomic_long_t deny_ro    = ATOMIC_LONG_INIT(0);
+          static atomic_long_t deny_wr    = ATOMIC_LONG_INIT(0);
+          static atomic_long_t deny_wipe  = ATOMIC_LONG_INIT(0);
+          static atomic_long_t deny_bpf   = ATOMIC_LONG_INIT(0);
+          static atomic_long_t deny_sf    = ATOMIC_LONG_INIT(0);
+          static atomic_long_t deny_fa    = ATOMIC_LONG_INIT(0);
+
+          /* 六路 kprobe 的挂载状态，status 参数要读，先声明 */
+          static bool bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok;
+
           /* ---------------- guard_pids 参数 ---------------- */
 
           /*
@@ -751,12 +791,8 @@ jobs:
            *
            * 允许改写的情形只有三种：
            *   1) 名单还是空的           —— 首次登记
-           *   2) 发起者就是本模块那份 afd —— 按 inode 认，不是看进程名
+           *   2) 发起者就是本模块那份 afd —— 按可执行文件名认，不是看进程名
            *   3) 名单里的进程全都没了     —— afd 崩溃重启后的接管
-           *
-           * 第 2 条不比对名字：afd 的 comm 是随机名（sspmd76 之类），抄个同名进程
-           * 太容易；而 inode 在整机生命周期内唯一，且那个文件被钉了 immutable，
-           * 攻击者拿不到同一个 inode。
            */
           /*
            * 这个进程跑的是不是 afd。
@@ -794,11 +830,10 @@ jobs:
            * 名单里是否还有活着的 afd。
            *
            * 用途是给写权限兜底。afd 的 stop 是客户端进程去清名单的（那时守护
-           * 已经退出），如果一律按"名单里还有活人"来拒，stop 会在这一步静默失败，
-           * 后面杀探针又被 ko 拦回去。所以把判据收窄成"还活着的 afd"：
+           * 已经退出），如果一律按"名单里还有活人"来拒，stop 会在这一步静默失败。
+           * 所以把判据收窄成"还活着的 afd"：
            *   - 守护活着 -> 外部改写一律拒绝（攻击者挡在这里）
            *   - 守护已死、只剩探针 -> 放行，让 stop / 部署脚本能正常收尾
-           * 攻击者想清名单，必须先真正杀死 afd，而那一关被 signal hook 守着。
            */
           static bool has_live_afd(void)
           {
@@ -907,10 +942,6 @@ jobs:
           	if (n == 0)
           		return -EPERM;
 
-          	/*
-          	 * 名单写权限：只认本模块的 afd、名单内的现存进程、或旧名单全灭后的
-          	 * 接管。root 直接 echo 一串陌生 pid 过来会被这里挡回去。
-          	 */
           	if (!guard_write_allowed()) {
           		pr_warn_ratelimited("antiformat: guard_pids write denied for pid %d (%s)\n",
           				    current->pid, current->comm);
@@ -921,7 +952,6 @@ jobs:
           	 * 记下进程名作为 pid 复用的二次校验。
           	 * 只看 pid 的话，afd 挂掉后这个 pid 被别的进程拿走，signal hook 会
           	 * 继续拦无辜进程（包括 system_server），很难排查。
-          	 * 进程已退出时 comm 留空，退化成只比 pid。
           	 */
           	for (i = 0; i < n; i++) {
           		struct pid *pid;
@@ -973,11 +1003,14 @@ jobs:
           {
           	return scnprintf(buf, PAGE_SIZE,
           			 "selfpin=%d refcnt=%d sig_hook=%d nokp_hook=%d guard_cnt=%d "
-          			 "denied_sig=%ld denied_nokp=%ld\n",
+          			 "denied_sig=%ld denied_nokp=%ld route=0x%x "
+          			 "bio=%d bwr=%d bfa=%d bsys=%d sfl=%d\n",
           			 selfpin, module_refcount(THIS_MODULE),
           			 sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt),
           			 atomic_long_read(&denied_sig),
-          			 atomic_long_read(&denied_nokp));
+          			 atomic_long_read(&denied_nokp),
+          			 READ_ONCE(route_mask),
+          			 bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok);
           }
 
           static const struct kernel_param_ops status_ops = {
@@ -985,6 +1018,25 @@ jobs:
           };
           module_param_cb(status, &status_ops, NULL, 0444);
           MODULE_PARM_DESC(status, "hook state and deny counters (read only)");
+
+          /* 六路命中计数，面板直接读 */
+          static int stats_get(char *buf, const struct kernel_param *kp)
+          {
+          	return scnprintf(buf, PAGE_SIZE,
+          			 "ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld\n",
+          			 atomic_long_read(&deny_ro),
+          			 atomic_long_read(&deny_wr),
+          			 atomic_long_read(&deny_wipe),
+          			 atomic_long_read(&deny_bpf),
+          			 atomic_long_read(&deny_sf),
+          			 atomic_long_read(&deny_fa));
+          }
+
+          static const struct kernel_param_ops stats_ops = {
+          	.get = stats_get,
+          };
+          module_param_cb(stats, &stats_ops, NULL, 0444);
+          MODULE_PARM_DESC(stats, "per-route deny counters (read only)");
 
           static int af_guarded(int nr, const struct task_struct *t)
           {
@@ -1014,11 +1066,9 @@ jobs:
           /*
            * 只拦"有人要主动杀进程"会用到的那几个信号。
            *
-           * 早期的写法不分信号一律拦，这会把内核自己的致命信号也挡掉：
            * SIGSEGV / SIGBUS / SIGILL / SIGFPE / SIGABRT 是进程出错或 abort() 时
-           * 用来终止它的，拦住之后崩溃进程既不退出也不 core dump，只能卡在那里；
-           * SIGCHLD 是回收子进程用的，SIGSTOP / SIGCONT / SIGTSTP 属于作业控制，
-           * 拦了会让调试和前后台切换失灵。
+           * 用来终止它的，拦住之后崩溃进程既不退出也不 core dump；
+           * SIGCHLD 是回收子进程用的，SIGSTOP / SIGCONT / SIGTSTP 属于作业控制。
            */
           static bool af_sig_blockable(int sig)
           {
@@ -1038,18 +1088,9 @@ jobs:
 
           /* ---------------- 拦 rmmod ----------------
            *
-           * 这里曾经挂了一个 __arm64_sys_delete_module 的 kprobe，pre_handler 里改
-           * x0=-EPERM 再 override_function_with_return()，实测会把整机拖死：
-           * 单次 rmmod 之后 denied_rmmod 每秒涨一千五百万，rmmod 进程永远停在 R 态，
-           * kill -9 无效，dmesg 被刷满，load 冲到 20。
-           *
-           * 说明在 6.6 + CFI 的 arm64 上，override 之后控制流又回到了函数入口，
-           * BRK 反复触发 —— 也就是在自己 hook 自己。
-           *
-           * 但这条 hook 本来就是多余的：selfpin 用 try_module_get() 把 refcnt 顶到 1，
-           * 内核 delete_module() 自己就会返回 -EBUSY（"Module in use"），
-           * 不需要任何 hook 介入。Android 内核也没开 CONFIG_MODULE_FORCE_UNLOAD，
-           * rmmod -f 同样过不去。所以直接删掉，只留引用计数。
+           * selfpin 用 try_module_get() 把 refcnt 顶到 1，内核 delete_module() 自己
+           * 就返回 -EBUSY，不需要任何 hook 介入。Android 内核也没开
+           * CONFIG_MODULE_FORCE_UNLOAD，rmmod -f 同样过不去。
            */
 
           /* ---------------- 拦信号 ---------------- */
@@ -1058,13 +1099,12 @@ jobs:
            * 防雪崩闸门。
            *
            * override_function_with_return() 在 6.6 + CFI 的 arm64 上可能把控制流送回
-           * 函数入口自我重入 —— rmmod 那条 hook 就是这么把整机拖死的（每秒
-           * 1500 万次 handler、load 20）。信号这条路用的是同一手法，所以先加一道闸：
+           * 函数入口自我重入 —— 早期 rmmod 那条 hook 就是这么把整机拖死的。
            * 一秒内命中超过 5 万次，说明不是正常投递而是在自旋或有人在刷。
            *
            * 闸门触发后不跳过函数体，改成把 sig 换成 SIGCONT 再放行（见 sig_pre）：
            * 内核照常走完这次投递，不会 reentry；被保护进程收到的只是一串无害的
-           * "继续"。这样即使有人一秒刷十万次 kill -9，也一次都杀不掉。
+           * "继续"。
            */
           static atomic_t sig_hits = ATOMIC_INIT(0);
           static unsigned long sig_hits_ts;
@@ -1082,9 +1122,6 @@ jobs:
            * int group_send_sig_info(int sig, struct kernel_siginfo *info,
            *                         struct task_struct *p, enum pid_type type)
            *   x0 = sig, x1 = info, x2 = task_struct *
-           *
-           * 所有单进程投递最终都走这里；组杀在 kill_pgrp 里只遍历、仍逐个调它，
-           * 所以 tgkill / tkill / pidfd_send_signal / kill(-1) 一并覆盖。
            */
           static int sig_pre(struct kprobe *p, struct pt_regs *regs)
           {
@@ -1109,9 +1146,7 @@ jobs:
 
           	/*
           	 * 自己给自己发信号要放行。
-          	 * afd 的 stop / restart 就是 kill(getpid(), SIGKILL) 杀掉自己，
-          	 * 同时还会去杀 watchdog。如果把这些 pid 写进名单又一律拦，
-          	 * 控制命令本身就失效了，stop 不掉、restart 卡死。
+          	 * afd 的 stop / restart 就是 kill(getpid(), SIGKILL) 杀掉自己。
           	 * 只放行"发起者就是目标"这一种，别人来杀照样拦。
           	 */
           	if (current && current->pid == nr)
@@ -1150,8 +1185,7 @@ jobs:
            *
            * 6.6 上 kernel/kprobes.c 里 disable_kprobes() 被内联掉了（register_kprobe
            * 返回 -2），所以改成候选轮询：从触发 disarm 的入口往下找，哪个符号还在
-           * 就挂哪个。这三个都在"用户态请求关闭"这条路上，又都不在单条 kprobe
-           * 注销路径上，override 过去不会和内核自己的清理流程打架。
+           * 就挂哪个。
            */
           static const char * const nokp_candidates[] = {
           	"disable_kprobes",
@@ -1170,7 +1204,337 @@ jobs:
           	return 1;
           }
 
+          /* ================= 六路块设备防护 ================= */
+
+          /*
+           * 同步阻断闸门。
+           *
+           * override_function_with_return() 改 PC 后如果 CFI 把控制流送回入口，
+           * 就会每秒反复进 handler。六路防护的频率远高于信号那条，所以单独计量。
+           *
+           * 超过阈值时直接 return 0（完全放行），让内核正常执行原始函数，
+           * 循环立刻被打破。宁可这一秒不拦，也不能把整机拖死。
+           */
+          static atomic_t deny_hits = ATOMIC_INIT(0);
+          static unsigned long deny_ts;
+
+          static bool deny_storm(void)
+          {
+          	if (time_after(jiffies, READ_ONCE(deny_ts) + HZ)) {
+          		WRITE_ONCE(deny_ts, jiffies);
+          		atomic_set(&deny_hits, 0);
+          	}
+          	return atomic_inc_return(&deny_hits) > 50000;
+          }
+
+          /* 置返回值 -EPERM 并把 PC 直接指回 LR，函数体一行不执行 */
+          static void deny_return(struct pt_regs *regs)
+          {
+          	regs->regs[0] = (unsigned long)(long)-EPERM;
+          	override_function_with_return(regs);
+          }
+
+          /* 块设备 ioctl cmd 取值 */
+          #define AF_BLKROSET     0x125Du
+          #define AF_BLKDISCARD   0x1277u
+          #define AF_BLKSECDISCARD 0x127Bu
+          #define AF_BLKZEROOUT   0x127Fu
+          #define AF_BLKPG        0x1269u
+
+          /* fallocate mode 里唯一会改盘上内容的两位 */
+          #define AF_PUNCH_HOLE   0x02
+          #define AF_ZERO_RANGE   0x10
+
+          /* bpf() 里能摘掉探针的两条命令 */
+          #define AF_BPF_LINK_DETACH 32
+          #define AF_BPF_LINK_UPDATE 29
+
+          /* FS_IOC_SETFLAGS 与不可变位 */
+          #define AF_FS_IOC_SETFLAGS 0x40086602u
+          #define AF_FS_IMMUTABLE    0x00000010
+
+          /*
+           * 第 1 路 + 第 3 路：blkdev_ioctl
+           *
+           *   int blkdev_ioctl(struct block_device *bdev, blk_mode_t mode,
+           *                    unsigned int cmd, unsigned long arg)
+           *
+           * 但老内核（以及部分分支）是 3 参数 (bdev, cmd, arg)。两种形态的 x2
+           * 语义完全不同：4 参数时 x2 是 cmd（小整数），3 参数时 x2 是 arg（用户指针）。
+           * 用户指针必然大于 0xffff，所以用这个边界就能区分，不需要运行时探测。
+           */
+          static int pre_blkioctl(struct kprobe *p, struct pt_regs *regs)
+          {
+          	unsigned long cmd, arg;
+          	int val;
+
+          	if (!(READ_ONCE(route_mask) & 0x5))
+          		return 0;
+
+          	if (regs->regs[2] <= 0xffff) {
+          		cmd = regs->regs[2];
+          		arg = regs->regs[3];
+          	} else {
+          		cmd = regs->regs[1];
+          		arg = regs->regs[2];
+          	}
+
+          	switch (cmd) {
+          	case AF_BLKROSET: {
+          		if (!(READ_ONCE(route_mask) & 0x1))
+          			return 0;
+          		/*
+          		 * 只拦"解除只读"（val == 0）。
+          		 * mount -o ro 会调 BLKROSET(1) 把设备设成只读，那是正常流程，
+          		 * 一律拦会让只读挂载失败，所以必须读一眼参数。
+          		 * pre_handler 里不能 sleep，用 nofault 版本。
+          		 */
+          		if (copy_from_user_nofault(&val, (void __user *)arg, sizeof(val)))
+          			return 0;
+          		if (val != 0)
+          			return 0;
+
+          		if (deny_storm()) {
+          			pr_warn_ratelimited("antiformat: storm, blkroset pass-through\n");
+          			return 0;
+          		}
+          		atomic_long_inc(&deny_ro);
+          		deny_return(regs);
+          		pr_info_ratelimited("antiformat: BLKROSET(0) denied pid %d (%s) total %ld\n",
+          				    current->pid, current->comm,
+          				    atomic_long_read(&deny_ro));
+          		return 1;
+          	}
+
+          	case AF_BLKDISCARD:
+          	case AF_BLKSECDISCARD:
+          	case AF_BLKZEROOUT:
+          	case AF_BLKPG:
+          		if (!(READ_ONCE(route_mask) & 0x4))
+          			return 0;
+          		if (deny_storm()) {
+          			pr_warn_ratelimited("antiformat: storm, wipe ioctl pass-through\n");
+          			return 0;
+          		}
+          		atomic_long_inc(&deny_wipe);
+          		deny_return(regs);
+          		pr_info_ratelimited("antiformat: wipe ioctl 0x%lx denied pid %d (%s) total %ld\n",
+          				    cmd, current->pid, current->comm,
+          				    atomic_long_read(&deny_wipe));
+          		return 1;
+
+          	default:
+          		return 0;
+          	}
+          }
+
+          /*
+           * 第 2 路：blkdev_write_iter
+           *
+           *   ssize_t blkdev_write_iter(struct kiocb *iocb, struct iov_iter *from)
+           *
+           * 任何直接写裸块设备的动作。普通文件写入、/dev/null、管道都不经过这里，
+           * 只有 open("/dev/block/...") 之后 write 才会走到，所以不做条件判断。
+           *
+           * 注意：正常系统格式化、OTA 写分区也会经过这里。如果某些机型上出现
+           * 格式化失败，把 route_mask 的 bit1 关掉即可。
+           */
+          static int pre_bwrite(struct kprobe *p, struct pt_regs *regs)
+          {
+          	if (!(READ_ONCE(route_mask) & 0x2))
+          		return 0;
+
+          	if (deny_storm()) {
+          		pr_warn_ratelimited("antiformat: storm, blk write pass-through\n");
+          		return 0;
+          	}
+
+          	atomic_long_inc(&deny_wr);
+          	deny_return(regs);
+          	pr_info_ratelimited("antiformat: raw block write denied pid %d (%s) total %ld\n",
+          			    current->pid, current->comm,
+          			    atomic_long_read(&deny_wr));
+          	return 1;
+          }
+
+          /*
+           * 第 6 路：blkdev_fallocate
+           *
+           *   int blkdev_fallocate(struct file *file, int mode, loff_t start, loff_t len)
+           *   x1 = mode
+           *
+           * fallocate(2) 在块设备 fd 上由 blkdev_fops.fallocate 直接接管，既不过
+           * blkdev_ioctl 也不过 blkdev_write_iter，是唯一一条一条命令就能抹盘的路径。
+           *
+           * 内核只认 PUNCH_HOLE 和 ZERO_RANGE 两种模式，其余直接 -EOPNOTSUPP，
+           * 所以只看这两位，避免误伤。
+           */
+          static int pre_bfalloc(struct kprobe *p, struct pt_regs *regs)
+          {
+          	int mode = (int)regs->regs[1];
+
+          	if (!(READ_ONCE(route_mask) & 0x20))
+          		return 0;
+
+          	if (!(mode & (AF_PUNCH_HOLE | AF_ZERO_RANGE)))
+          		return 0;
+
+          	if (deny_storm()) {
+          		pr_warn_ratelimited("antiformat: storm, fallocate pass-through\n");
+          		return 0;
+          	}
+
+          	atomic_long_inc(&deny_fa);
+          	deny_return(regs);
+          	pr_info_ratelimited("antiformat: block fallocate mode=0x%x denied pid %d (%s) total %ld\n",
+          			    mode, current->pid, current->comm,
+          			    atomic_long_read(&deny_fa));
+          	return 1;
+          }
+
+          /*
+           * 第 4 路：__sys_bpf
+           *
+           *   int __sys_bpf(int cmd, bpfptr_t uattr, unsigned int size)
+           *   x0 = cmd
+           *
+           * 攻击者拿到 root 后不需要碰内核，两行就能把探针摘掉：
+           *     fd = bpf(BPF_OBJ_GET, {pathname:"/sys/fs/bpf/af_bwrite"})
+           *     bpf(BPF_LINK_DETACH, {link_fd: fd})
+           *
+           * 故意不拦 cmd == 9（BPF_PROG_DETACH）：那是 cgroup 老接口，netd 卸载
+           * 网络过滤规则时会用到，拦了会直接把网络搞断。
+           */
+          static int pre_bsys(struct kprobe *p, struct pt_regs *regs)
+          {
+          	unsigned long cmd = regs->regs[0];
+
+          	if (!(READ_ONCE(route_mask) & 0x8))
+          		return 0;
+
+          	if (cmd != AF_BPF_LINK_DETACH && cmd != AF_BPF_LINK_UPDATE)
+          		return 0;
+
+          	if (deny_storm()) {
+          		pr_warn_ratelimited("antiformat: storm, bpf pass-through\n");
+          		return 0;
+          	}
+
+          	atomic_long_inc(&deny_bpf);
+          	deny_return(regs);
+          	pr_warn_ratelimited("antiformat: bpf cmd %lu (detach/update) denied pid %d (%s) total %ld\n",
+          			    cmd, current->pid, current->comm,
+          			    atomic_long_read(&deny_bpf));
+          	return 1;
+          }
+
+          /*
+           * 第 5 路：do_vfs_ioctl + FS_IOC_SETFLAGS
+           *
+           *   int do_vfs_ioctl(struct file *filp, unsigned int fd,
+           *                    unsigned int cmd, unsigned long arg)
+           *   x0 = filp  x2 = cmd  x3 = arg(用户指针)
+           *
+           * 判定链：
+           *   1. cmd == FS_IOC_SETFLAGS(0x40086602)
+           *   2. 新 flags 里不含 FS_IMMUTABLE_FL —— 说明这次是"清"不是"加"
+           *   3. filp 的 dentry 向上 4 层内出现模块目录名
+           *   4. 命中 → -EPERM
+           *
+           * 用 dentry 名字而不是 inode：afd 的 restore_self 会 rename 换 inode，
+           * 名字不变。
+           */
+          static bool dentry_in_moddir(const struct dentry *d)
+          {
+          	int nlen = (int)strlen(moddir_str);
+          	int i;
+
+          	if (nlen <= 0)
+          		return false;
+
+          	for (i = 0; i < 4 && d; i++, d = d->d_parent) {
+          		if ((int)d->d_name.len == nlen &&
+          		    !strncmp(d->d_name.name, moddir_str, nlen))
+          			return true;
+          		if (d == d->d_parent)
+          			break;
+          	}
+          	return false;
+          }
+
+          static int pre_setflags(struct kprobe *p, struct pt_regs *regs)
+          {
+          	struct file *filp = (struct file *)regs->regs[0];
+          	unsigned int cmd = (unsigned int)regs->regs[2];
+          	unsigned long arg = regs->regs[3];
+          	int flags = 0;
+          	bool hit = false;
+
+          	if (!(READ_ONCE(route_mask) & 0x10))
+          		return 0;
+
+          	if (cmd != AF_FS_IOC_SETFLAGS)
+          		return 0;
+
+          	/*
+          	 * 只读 4 字节：busybox 的 chattr 传的是 int，读 8 字节会越界到栈上
+          	 * 相邻数据，虽然低位判断不受影响，但跨页时 nofault 会失败。
+          	 */
+          	if (copy_from_user_nofault(&flags, (void __user *)arg, sizeof(flags)))
+          		return 0;
+
+          	/* 是"加"不可变，放行 */
+          	if (flags & AF_FS_IMMUTABLE)
+          		return 0;
+
+          	if (!filp || !filp->f_path.dentry)
+          		return 0;
+
+          	rcu_read_lock();
+          	hit = dentry_in_moddir(filp->f_path.dentry);
+          	rcu_read_unlock();
+
+          	if (!hit)
+          		return 0;
+
+          	if (deny_storm()) {
+          		pr_warn_ratelimited("antiformat: storm, setflags pass-through\n");
+          		return 0;
+          	}
+
+          	atomic_long_inc(&deny_sf);
+          	deny_return(regs);
+          	pr_warn_ratelimited("antiformat: chattr -i on %s denied pid %d (%s) total %ld\n",
+          			    moddir_str, current->pid, current->comm,
+          			    atomic_long_read(&deny_sf));
+          	return 1;
+          }
+
+          static struct kprobe kp_bio;
+          static struct kprobe kp_bwr;
+          static struct kprobe kp_bfa;
+          static struct kprobe kp_bpf;
+          static struct kprobe kp_sfl;
+
           /* ---------------- init / exit ---------------- */
+
+          static int af_hook(const char *sym, struct kprobe *kp, kprobe_pre_handler_t fn,
+          		   const char *tag, bool *ok)
+          {
+          	int ret;
+
+          	memset(kp, 0, sizeof(*kp));
+          	kp->symbol_name = sym;
+          	kp->pre_handler = fn;
+          	ret = register_kprobe(kp);
+          	if (ret) {
+          		pr_warn("antiformat: hook %s (%s) failed: %d\n", sym, tag, ret);
+          		return ret;
+          	}
+          	*ok = true;
+          	pr_info("antiformat: hook %s (%s) ok\n", sym, tag);
+          	return 0;
+          }
 
           static int __init af_init(void)
           {
@@ -1187,6 +1551,7 @@ jobs:
           		}
           	}
 
+          	/* ---- 原有两层 ---- */
           	kp_sig.symbol_name = "group_send_sig_info";
           	kp_sig.pre_handler = sig_pre;
           	ret = register_kprobe(&kp_sig);
@@ -1216,25 +1581,47 @@ jobs:
           			pr_warn("antiformat: no kprobe disarm guard installed\n");
           	}
 
-          	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d(%s) guard=%d\n",
+          	/* ---- 六路块设备防护 ---- */
+          	af_hook("blkdev_ioctl",       &kp_bio, pre_blkioctl, "ro+wipe", &bio_ok);
+          	af_hook("blkdev_write_iter",  &kp_bwr, pre_bwrite,   "bwrite",  &bwr_ok);
+          	af_hook("blkdev_fallocate",   &kp_bfa, pre_bfalloc,  "bfalloc", &bfa_ok);
+          	af_hook("__sys_bpf",          &kp_bpf, pre_bsys,     "bsys",    &bpf_ok);
+          	af_hook("do_vfs_ioctl",       &kp_sfl, pre_setflags, "setflags", &sfl_ok);
+
+          	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d(%s) guard=%d "
+          		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d moddir=%s\n",
           		selfpin, module_refcount(THIS_MODULE),
           		sig_ok, nokp_ok, nokp_ok ? nokp_active : "-",
-          		READ_ONCE(guard_pid_cnt));
+          		READ_ONCE(guard_pid_cnt), READ_ONCE(route_mask),
+          		bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok, moddir_str);
           	return 0;
           }
 
           static void __exit af_exit(void)
           {
+          	if (sfl_ok)
+          		unregister_kprobe(&kp_sfl);
+          	if (bpf_ok)
+          		unregister_kprobe(&kp_bpf);
+          	if (bfa_ok)
+          		unregister_kprobe(&kp_bfa);
+          	if (bwr_ok)
+          		unregister_kprobe(&kp_bwr);
+          	if (bio_ok)
+          		unregister_kprobe(&kp_bio);
           	if (nokp_ok)
           		unregister_kprobe(&kp_nokp);
           	if (sig_ok)
           		unregister_kprobe(&kp_sig);
-          	pr_info("antiformat: kmod exit, denied sig=%ld nokp=%ld\n",
-          		atomic_long_read(&denied_sig), atomic_long_read(&denied_nokp));
+          	pr_info("antiformat: kmod exit, ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld\n",
+          		atomic_long_read(&deny_ro), atomic_long_read(&deny_wr),
+          		atomic_long_read(&deny_wipe), atomic_long_read(&deny_bpf),
+          		atomic_long_read(&deny_sf), atomic_long_read(&deny_fa));
           }
 
           module_init(af_init);
           module_exit(af_exit);
+
           AFEOF
           echo 'obj-m += af_guard_kmod.o' > "$WORKDIR/antiformat_kmod/Kbuild"
           export PATH="$WORKDIR/kernel_workspace/clang18/bin:$PATH"
