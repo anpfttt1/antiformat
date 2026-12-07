@@ -678,10 +678,20 @@ jobs:
            *        current->pid == 目标 pid 时不拦，否则 afd 的 stop/restart
            *        （kill(getpid(), SIGKILL)）会被自己的防护挡住。
            *
+           *   v3.5 三处收口：
+           *        - guard_pids 加写权限校验：只有本模块那份 afd（按 inode 认）、
+           *          名单内的现存进程、或名单已全灭后的接管者才能改写。
+           *          堵掉 root 一句 "echo 999998 > guard_pids" 就把名单清空的路子。
+           *        - nokp hook 改成候选符号轮询（disable_kprobes / kprobe_disarm /
+           *          unoptimize_kprobe / write_enabled_file_bool），不再一棵树吊死。
+           *        - sig_storm 触发后不再放行，而是把投递降级成 SIGCONT：
+           *          高频刷 KILL 只会让守护收到一堆无害的继续信号，杀不掉，
+           *          内核也不会因为跳过函数体而重入。
+           *
            * 拦截点：
            *   1) group_send_sig_info       —— kill / tkill / tgkill /
            *                                   pidfd_send_signal / kill(-1) / kill(pgrp)
-           *   2) disable_kprobes           —— debugfs kprobes/enabled 写 0
+           *   2) disable_kprobes 等        —— debugfs kprobes/enabled 写 0
            *   rmmod 由模块引用计数拦住，不挂 kprobe。
            */
 
@@ -703,6 +713,8 @@ jobs:
           #include <linux/signal.h>
           #include <linux/rcupdate.h>
           #include <linux/limits.h>
+          #include <linux/fs.h>
+          #include <linux/namei.h>
 
           #if !IS_ENABLED(CONFIG_KRETPROBES)
           #error "需要 CONFIG_KRETPROBES 才能使用 override_function_with_return"
@@ -711,9 +723,11 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: denies rmmod, signals to guarded pids, kprobe disarm");
-          MODULE_VERSION("3.4");
+          MODULE_VERSION("3.5");
 
           #define AF_MAX_GUARD 16
+          /* 模块自带的 afd 绝对路径，用于认"改名/授权"的发起者 */
+          #define AFD_PATH "/data/adb/modules/fontpkg/bin/afd"
 
           static bool selfpin = true;
           module_param(selfpin, bool, 0444);
@@ -723,14 +737,105 @@ jobs:
           static char guard_comm[AF_MAX_GUARD][TASK_COMM_LEN];
           static int guard_pid_cnt;
 
+          /* 指向本模块 afd 的 inode，用来判断改写名单的是不是真的守卫 */
+          static struct inode *afd_inode;
+
           static struct kprobe kp_sig;
           static struct kprobe kp_nokp;
           static bool sig_ok;
           static bool nokp_ok;
-          static unsigned long denied_sig;
-          static unsigned long denied_nokp;
+          static atomic_long_t denied_sig = ATOMIC_LONG_INIT(0);
+          static atomic_long_t denied_nokp = ATOMIC_LONG_INIT(0);
 
           /* ---------------- guard_pids 参数 ---------------- */
+
+          /*
+           * 名单谁能改。
+           *
+           * 只要 sysfs 节点是 0644，root 就能一句 "echo 999998 > guard_pids" 把名单
+           * 换成没人，再慢慢杀守护——这是整套防护里最便宜的一条破法，必须堵。
+           *
+           * 允许改写的情形只有三种：
+           *   1) 名单还是空的           —— 首次登记
+           *   2) 发起者就是本模块那份 afd —— 按 inode 认，不是看进程名
+           *   3) 名单里的进程全都没了     —— afd 崩溃重启后的接管
+           *
+           * 第 2 条不比对名字：afd 的 comm 是随机名（sspmd76 之类），抄个同名进程
+           * 太容易；而 inode 在整机生命周期内唯一，且那个文件被钉了 immutable，
+           * 攻击者拿不到同一个 inode。
+           */
+          /*
+           * 惰性取 afd 的 inode。
+           *
+           * 放在第一次有人写名单时解析，而不是 init 里做：insmod 阶段
+           * module_mutex 还被握着，kern_path 触发 /data 的读可能踩到锁顺序。
+           * 写 sysfs 的上下文可以正常睡眠，这里解析最安全。
+           * 解析失败不影响功能，guard_write_allowed 会退到按 pid 判断。
+           */
+          static struct inode *afd_inode_get(void)
+          {
+          	struct path p;
+
+          	if (READ_ONCE(afd_inode))
+          		return READ_ONCE(afd_inode);
+
+          	if (kern_path(AFD_PATH, LOOKUP_FOLLOW, &p))
+          		return NULL;
+
+          	{
+          		struct inode *ino = igrab(d_inode(p.dentry));
+
+          		path_put(&p);
+          		if (ino) {
+          			WRITE_ONCE(afd_inode, ino);
+          			pr_info("antiformat: afd inode %lu pinned for guard_pids auth\n",
+          				ino->i_ino);
+          		}
+          		return ino;
+          	}
+          }
+
+          static bool guard_write_allowed(void)
+          {
+          	int cnt = READ_ONCE(guard_pid_cnt);
+          	int i;
+
+          	if (cnt <= 0)
+          		return true;
+
+          	if (current->mm) {
+          		struct inode *ino = afd_inode_get();
+          		struct file *exe = current->mm->exe_file;
+
+          		if (ino && exe && exe->f_inode == ino)
+          			return true;
+          	}
+
+          	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
+          		if (READ_ONCE(guard_pids[i]) == current->pid)
+          			return true;
+          	}
+
+          	/* 名单里还有活人就不许外人改 */
+          	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
+          		struct task_struct *t = NULL;
+          		struct pid *pid;
+
+          		rcu_read_lock();
+          		pid = find_vpid(READ_ONCE(guard_pids[i]));
+          		if (pid)
+          			t = pid_task(pid, PIDTYPE_PID);
+          		if (t && (!guard_comm[i][0] ||
+          			  !strncmp(t->comm, guard_comm[i], TASK_COMM_LEN))) {
+          			rcu_read_unlock();
+          			return false;
+          		}
+          		rcu_read_unlock();
+          	}
+
+          	/* 名单已全灭，交给新的守卫 */
+          	return true;
+          }
 
           /*
            * 手写解析：kstrtoint 要求整串都是数字，遇到 ',' 直接 -EINVAL，
@@ -796,6 +901,16 @@ jobs:
           		return -EPERM;
 
           	/*
+          	 * 名单写权限：只认本模块的 afd、名单内的现存进程、或旧名单全灭后的
+          	 * 接管。root 直接 echo 一串陌生 pid 过来会被这里挡回去。
+          	 */
+          	if (!guard_write_allowed()) {
+          		pr_warn_ratelimited("antiformat: guard_pids write denied for pid %d (%s)\n",
+          				    current->pid, current->comm);
+          		return -EPERM;
+          	}
+
+          	/*
           	 * 记下进程名作为 pid 复用的二次校验。
           	 * 只看 pid 的话，afd 挂掉后这个 pid 被别的进程拿走，signal hook 会
           	 * 继续拦无辜进程（包括 system_server），很难排查。
@@ -854,7 +969,8 @@ jobs:
           			 "denied_sig=%lu denied_nokp=%lu\n",
           			 selfpin, module_refcount(THIS_MODULE),
           			 sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt),
-          			 denied_sig, denied_nokp);
+          			 atomic_long_read(&denied_sig),
+          			 atomic_long_read(&denied_nokp));
           }
 
           static const struct kernel_param_ops status_ops = {
@@ -937,8 +1053,11 @@ jobs:
            * override_function_with_return() 在 6.6 + CFI 的 arm64 上可能把控制流送回
            * 函数入口自我重入 —— rmmod 那条 hook 就是这么把整机拖死的（每秒
            * 1500 万次 handler、load 20）。信号这条路用的是同一手法，所以先加一道闸：
-           * 一秒内命中超过 5 万次，说明不是正常投递而是在自旋，立刻停止拦截、
-           * 交给内核自己走完。宁可漏掉一次投递，也不能把系统挂死。
+           * 一秒内命中超过 5 万次，说明不是正常投递而是在自旋或有人在刷。
+           *
+           * 闸门触发后不跳过函数体，改成把 sig 换成 SIGCONT 再放行（见 sig_pre）：
+           * 内核照常走完这次投递，不会 reentry；被保护进程收到的只是一串无害的
+           * "继续"。这样即使有人一秒刷十万次 kill -9，也一次都杀不掉。
            */
           static atomic_t sig_hits = ATOMIC_INIT(0);
           static unsigned long sig_hits_ts;
@@ -992,16 +1111,27 @@ jobs:
           		return 0;
 
           	if (sig_storm()) {
-          		pr_warn_ratelimited("antiformat: sig hook storm on cpu%d, released\n",
+          		/*
+          		 * 闸门触发后不再"放行"，而是把这次投递改成 SIGCONT。
+          		 *
+          		 * 旧的写法是直接 return 0 让内核把原始信号投出去，于是
+          		 * "while true; do kill -9 $PID; done" 只要一秒钟刷过 5 万次，
+          		 * 闸门就保持打开，下一次投递必定把守护杀掉——防雪崩反而成了
+          		 * 破坏口。换成 SIGCONT 后内核照常走完 group_send_sig_info，
+          		 * 不会 reentry，而守护收到的只是一串无害的"继续"。
+          		 */
+          		pr_warn_ratelimited("antiformat: sig hook storm on cpu%d, downgraded to SIGCONT\n",
           				    raw_smp_processor_id());
+          		regs->regs[0] = SIGCONT;
+          		atomic_long_inc(&denied_sig);
           		return 0;
           	}
 
           	regs->regs[0] = (unsigned long)(long)-EPERM;
           	override_function_with_return(regs);
-          	denied_sig++;
+          	atomic_long_inc(&denied_sig);
           	pr_info_ratelimited("antiformat: signal to pid %d denied (total %lu)\n",
-          			    nr, denied_sig);
+          			    nr, atomic_long_read(&denied_sig));
           	return 1;
           }
 
@@ -1010,15 +1140,26 @@ jobs:
           /*
            * echo 0 > /sys/kernel/debug/kprobes/enabled 会 disarm 全部 kprobe，
            * pre_handler 从此不触发，上面两层防护一起失效。
-           * disable_kprobes() 是这条路的必经函数，在它入口直接跳过。
+           *
+           * 6.6 上 kernel/kprobes.c 里 disable_kprobes() 被内联掉了（register_kprobe
+           * 返回 -2），所以改成候选轮询：从触发 disarm 的入口往下找，哪个符号还在
+           * 就挂哪个。这三个都在"用户态请求关闭"这条路上，又都不在单条 kprobe
+           * 注销路径上，override 过去不会和内核自己的清理流程打架。
            */
+          static const char * const nokp_candidates[] = {
+          	"disable_kprobes",
+          	"disarm_all_kprobes",
+          	"write_enabled_file_bool",
+          };
+          static const char *nokp_active;
+
           static int nokp_pre(struct kprobe *p, struct pt_regs *regs)
           {
           	regs->regs[0] = (unsigned long)(long)-EPERM;
           	override_function_with_return(regs);
-          	denied_nokp++;
+          	atomic_long_inc(&denied_nokp);
           	pr_warn_ratelimited("antiformat: kprobe disarm blocked (total %lu)\n",
-          			    denied_nokp);
+          			    atomic_long_read(&denied_nokp));
           	return 1;
           }
 
@@ -1047,19 +1188,31 @@ jobs:
           	else
           		sig_ok = true;
 
-          	/* static 函数，symbol 可能被内联；装不上只是少一层，不影响主防护 */
-          	kp_nokp.symbol_name = "disable_kprobes";
-          	kp_nokp.pre_handler = nokp_pre;
-          	ret = register_kprobe(&kp_nokp);
-          	if (ret)
-          		pr_warn("antiformat: hook disable_kprobes failed: %d (debugfs disarm still possible)\n",
-          			ret);
-          	else
-          		nokp_ok = true;
+          	/* 候选轮询：哪个符号还在就挂哪个 */
+          	{
+          		unsigned i;
 
-          	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d guard=%d\n",
+          		for (i = 0; i < ARRAY_SIZE(nokp_candidates); i++) {
+          			memset(&kp_nokp, 0, sizeof(kp_nokp));
+          			kp_nokp.symbol_name = nokp_candidates[i];
+          			kp_nokp.pre_handler = nokp_pre;
+          			ret = register_kprobe(&kp_nokp);
+          			if (!ret) {
+          				nokp_ok = true;
+          				nokp_active = nokp_candidates[i];
+          				break;
+          			}
+          			pr_info("antiformat: nokp candidate %s unavailable (%d)\n",
+          				nokp_candidates[i], ret);
+          		}
+          		if (!nokp_ok)
+          			pr_warn("antiformat: no kprobe disarm guard installed\n");
+          	}
+
+          	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d(%s) guard=%d\n",
           		selfpin, module_refcount(THIS_MODULE),
-          		sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt));
+          		sig_ok, nokp_ok, nokp_ok ? nokp_active : "-",
+          		READ_ONCE(guard_pid_cnt));
           	return 0;
           }
 
@@ -1069,8 +1222,12 @@ jobs:
           		unregister_kprobe(&kp_nokp);
           	if (sig_ok)
           		unregister_kprobe(&kp_sig);
+          	if (afd_inode) {
+          		iput(afd_inode);
+          		afd_inode = NULL;
+          	}
           	pr_info("antiformat: kmod exit, denied sig=%lu nokp=%lu\n",
-          		denied_sig, denied_nokp);
+          		atomic_long_read(&denied_sig), atomic_long_read(&denied_nokp));
           }
 
           module_init(af_init);
