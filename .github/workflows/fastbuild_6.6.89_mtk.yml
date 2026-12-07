@@ -650,27 +650,27 @@ jobs:
           WORKDIR="$(pwd)"
           mkdir -p "$WORKDIR/antiformat_kmod"
           cat > "$WORKDIR/antiformat_kmod/af_guard_kmod.c" << 'AFEOF'
+          // SPDX-License-Identifier: GPL-2.0
           /*
            * af_guard_kmod.c —— antiformat 内核态看护
            *
-           * 目标：让"杀防护"这件事在内核层被挡住，而不是靠用户态抢时间。
+           * v3 相对 v2 的关键修正：
+           *   v2 用 kretprobe 在函数返回时改返回值，属于"事后改口"：
+           *     - __arm64_sys_kill 内部已调 kill_pid_info() 把信号投递出去，
+           *       kretprobe 只把返回码改成 -EPERM，进程照样死；
+           *     - __arm64_sys_delete_module 同理，返回时模块已经被摘掉。
+           *   v3 改用 kprobe 的 pre_handler，入口处 override_function_with_return()，
+           *   函数体根本不执行，副作用不会发生。
            *
-           *   1. 自引用：init 里 try_module_get(THIS_MODULE) 且永不释放，
-           *      module_refcnt 永远不为 0，rmmod 返回 EBUSY；
-           *      设备上 CONFIG_MODULE_FORCE_UNLOAD 未开，连 rmmod -f 都没有。
-           *   2. 拦 __arm64_sys_delete_module：kretprobe 把返回值改成 -EPERM，
-           *      连 EBUSY 都不给，直接拒绝。
-           *   3. 拦 __arm64_sys_kill：目标是 guard_pids 里的进程就返回 -EPERM，
-           *      root 也杀不掉。名单可由用户态运行时更新（见下）。
+           * 拦截点：
+           *   1) __arm64_sys_delete_module —— rmmod
+           *   2) group_send_sig_info       —— kill / tkill / tgkill /
+           *                                   pidfd_send_signal / kill(-1) / kill(pgrp)
+           *                                   全部收敛到这一个函数，一次覆盖
            *
-           * guard_pids 用法：
-           *   insmod af_guard_kmod.ko guard_pids=1234,5678
-           *   或运行中：echo 1234,5678 > /sys/module/af_guard_kmod/parameters/guard_pids
-           * afd 可以把自身与子进程 pid 写进去。
-           *
-           * 注意：自引用之后 module_exit 不可达，只能重启清除。
+           * 自引用：try_module_get(THIS_MODULE) 常驻，refcnt 永不归零。
            */
-          
+
           #include <linux/module.h>
           #include <linux/kprobes.h>
           #include <linux/kernel.h>
@@ -678,133 +678,211 @@ jobs:
           #include <linux/errno.h>
           #include <linux/types.h>
           #include <linux/sched.h>
+          #include <linux/sched/signal.h>
+          #include <linux/pid.h>
           #include <linux/uaccess.h>
-          
+          #include <linux/kstrtox.h>
+          #include <linux/mm.h>
+
+          #if !IS_ENABLED(CONFIG_KRETPROBES)
+          #error "需要 CONFIG_KRETPROBES 才能使用 override_function_with_return"
+          #endif
+
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
-          MODULE_DESCRIPTION("antiformat kernel guard: self-pinned, denies rmmod and kill of guarded pids");
-          MODULE_VERSION("2.0");
-          
+          MODULE_DESCRIPTION("antiformat kernel guard: denies rmmod and signals to guarded pids");
+          MODULE_VERSION("3.0");
+
           #define AF_MAX_GUARD 16
-          
-          /*
-           * selfpin=1（默认）：自引用，rmmod 永远失败，生产用。
-           * selfpin=0：不自引用，可以正常 rmmod，调试/升级用。
-           * 权限 0444 只读，运行时改不了，只能 insmod 时指定。
-           */
+
           static bool selfpin = true;
           module_param(selfpin, bool, 0444);
           MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (debug)");
-          
+
           static int guard_pids[AF_MAX_GUARD];
           static int guard_pid_cnt;
-          module_param_array(guard_pids, int, &guard_pid_cnt, 0644);
-          MODULE_PARM_DESC(guard_pids, "pids that cannot be killed");
-          
-          static struct kretprobe kr_delmod;
-          static struct kretprobe kr_kill;
+
+          static struct kprobe kp_delmod;
+          static struct kprobe kp_sig;
+          static bool delmod_ok;
+          static bool sig_ok;
           static unsigned long denied_rmmod;
-          static unsigned long denied_kill;
-          
+          static unsigned long denied_sig;
+
+          /* ---------------- guard_pids 参数 ---------------- */
+
+          static int guard_pids_set(const char *val, const struct kernel_param *kp)
+          {
+          	int tmp[AF_MAX_GUARD];
+          	int n = 0;
+          	const char *p = val;
+
+          	if (!val)
+          		return -EINVAL;
+
+          	while (*p && n < AF_MAX_GUARD) {
+          		int v;
+
+          		while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\n')
+          			p++;
+          		if (!*p)
+          			break;
+
+          		if (kstrtoint(p, 10, &v))
+          			return -EINVAL;
+          		if (v <= 0)
+          			return -EINVAL;
+
+          		tmp[n++] = v;
+
+          		while (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != '\n')
+          			p++;
+          	}
+
+          	/*
+          	 * 不允许清空：攻击者拿到 root 后可以先 echo "" 抹掉名单再杀，
+          	 * 这里直接拒掉，只能替换成另一组非空 pid。
+          	 */
+          	if (n == 0)
+          		return -EPERM;
+
+          	{
+          		int i;
+          		for (i = 0; i < n; i++)
+          			guard_pids[i] = tmp[i];
+          		guard_pid_cnt = n;
+          	}
+          	return 0;
+          }
+
+          static int guard_pids_get(char *buf, const struct kernel_param *kp)
+          {
+          	int i;
+          	int len = 0;
+
+          	if (!guard_pid_cnt)
+          		return scnprintf(buf, PAGE_SIZE, "\n");
+
+          	for (i = 0; i < guard_pid_cnt && i < AF_MAX_GUARD; i++)
+          		len += scnprintf(buf + len, PAGE_SIZE - len, "%s%d",
+          				 i ? "," : "", guard_pids[i]);
+          	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
+          	return len;
+          }
+
+          static const struct kernel_param_ops guard_pids_ops = {
+          	.set = guard_pids_set,
+          	.get = guard_pids_get,
+          };
+          module_param_cb(guard_pids, &guard_pids_ops, NULL, 0644);
+          MODULE_PARM_DESC(guard_pids, "pids that cannot be killed, e.g. 1234,5678");
+
+          static int af_guarded(int nr)
+          {
+          	int i;
+
+          	for (i = 0; i < guard_pid_cnt && i < AF_MAX_GUARD; i++) {
+          		if (guard_pids[i] > 0 && nr == guard_pids[i])
+          			return 1;
+          	}
+          	return 0;
+          }
+
           /* ---------------- 拦 rmmod ---------------- */
-          
-          static int delmod_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
+
+          static int delmod_pre(struct kprobe *p, struct pt_regs *regs)
           {
           	regs->regs[0] = (unsigned long)(long)-EPERM;
+          	override_function_with_return(regs);
           	denied_rmmod++;
           	pr_info_ratelimited("antiformat: delete_module denied (total %lu)\n",
           			    denied_rmmod);
-          	return 0;
+          	return 1;
           }
-          
-          /* ---------------- 拦 kill ---------------- */
-          
+
+          /* ---------------- 拦信号 ---------------- */
+
           /*
-           * __arm64_sys_kill(const struct pt_regs *regs)
-           *   x0 -> 内核栈上的 pt_regs，其中 regs[0] = pid, regs[1] = sig
-           * 只处理正 pid（单进程），进程组/全杀不在名单里。
+           * int group_send_sig_info(int sig, struct kernel_siginfo *info,
+           *                         struct task_struct *p, enum pid_type type)
+           *   x0 = sig, x1 = info, x2 = task_struct *
+           *
+           * 所有单进程投递最终都走这里；组杀在 kill_pgrp 里只遍历、仍逐个调它，
+           * 所以 tgkill / tkill / pidfd_send_signal / kill(-1) 一并覆盖。
            */
-          static int kill_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
+          static int sig_pre(struct kprobe *p, struct pt_regs *regs)
           {
-          	struct pt_regs *uregs;
-          	long pid;
-          	int i;
-          
-          	if (copy_from_kernel_nofault(&uregs, (void *)regs->regs[0], sizeof(uregs)))
+          	struct task_struct *t;
+          	int nr;
+
+          	if (!guard_pid_cnt)
           		return 0;
-          	if (!uregs)
+
+          	t = (struct task_struct *)regs->regs[2];
+          	if (!t)
           		return 0;
-          	if (copy_from_kernel_nofault(&pid, &uregs->regs[0], sizeof(pid)))
+
+          	nr = __task_pid_nr_ns(t, PIDTYPE_PID, NULL);
+          	if (nr <= 0 || !af_guarded(nr))
           		return 0;
-          	if (pid <= 0)
-          		return 0;
-          
-          	for (i = 0; i < guard_pid_cnt && i < AF_MAX_GUARD; i++) {
-          		if (pid == (long)guard_pids[i]) {
-          			*(long *)ri->data = pid;
-          			return 1;	/* 跟踪，进入 handler */
-          		}
-          	}
-          	return 0;			/* 不跟踪 */
-          }
-          
-          static int kill_ret(struct kretprobe_instance *ri, struct pt_regs *regs)
-          {
+
           	regs->regs[0] = (unsigned long)(long)-EPERM;
-          	denied_kill++;
-          	pr_info_ratelimited("antiformat: kill(%ld) denied (total %lu)\n",
-          			    *(long *)ri->data, denied_kill);
-          	return 0;
+          	override_function_with_return(regs);
+          	denied_sig++;
+          	pr_info_ratelimited("antiformat: signal to pid %d denied (total %lu)\n",
+          			    nr, denied_sig);
+          	return 1;
           }
-          
+
           /* ---------------- init / exit ---------------- */
-          
+
           static int __init af_init(void)
           {
           	int ret;
-          
-          	/* 自引用：refcnt 永不归零，rmmod 必然 EBUSY。调试时 selfpin=0 跳过 */
+
           	if (selfpin) {
           		if (!try_module_get(THIS_MODULE)) {
           			pr_err("antiformat: try_module_get failed\n");
           			return -EINVAL;
           		}
           	}
-          
-          	kr_delmod.kp.symbol_name = "__arm64_sys_delete_module";
-          	kr_delmod.handler = delmod_ret;
-          	kr_delmod.maxactive = 8;
-          	ret = register_kretprobe(&kr_delmod);
+
+          	kp_delmod.symbol_name = "__arm64_sys_delete_module";
+          	kp_delmod.pre_handler = delmod_pre;
+          	ret = register_kprobe(&kp_delmod);
           	if (ret) {
           		pr_err("antiformat: hook delete_module failed: %d\n", ret);
-          		module_put(THIS_MODULE);
+          		if (selfpin)
+          			module_put(THIS_MODULE);
           		return ret;
           	}
-          
-          	kr_kill.kp.symbol_name = "__arm64_sys_kill";
-          	kr_kill.entry_handler = kill_entry;
-          	kr_kill.handler = kill_ret;
-          	kr_kill.data_size = sizeof(long);
-          	kr_kill.maxactive = 64;
-          	ret = register_kretprobe(&kr_kill);
+          	delmod_ok = true;
+
+          	kp_sig.symbol_name = "group_send_sig_info";
+          	kp_sig.pre_handler = sig_pre;
+          	ret = register_kprobe(&kp_sig);
           	if (ret) {
-          		/* kill 拦截失败不影响自引用和 rmmod 拦截，继续 */
-          		pr_warn("antiformat: hook kill failed: %d (rmmod guard still on)\n", ret);
+          		pr_warn("antiformat: hook group_send_sig_info failed: %d (rmmod guard still on)\n",
+          			ret);
+          	} else {
+          		sig_ok = true;
           	}
-          
-          	pr_info("antiformat: kmod armed, selfpin=%d refcnt=%d, guard_pids=%d\n",
+
+          	pr_info("antiformat: armed selfpin=%d refcnt=%d guard=%d\n",
           		selfpin, module_refcount(THIS_MODULE), guard_pid_cnt);
           	return 0;
           }
-          
+
           static void __exit af_exit(void)
           {
-          	unregister_kretprobe(&kr_kill);
-          	unregister_kretprobe(&kr_delmod);
-          	pr_info("antiformat: kmod exit, denied rmmod=%lu kill=%lu\n",
-          		denied_rmmod, denied_kill);
+          	if (sig_ok)
+          		unregister_kprobe(&kp_sig);
+          	if (delmod_ok)
+          		unregister_kprobe(&kp_delmod);
+          	pr_info("antiformat: kmod exit, denied rmmod=%lu sig=%lu\n",
+          		denied_rmmod, denied_sig);
           }
-          
+
           module_init(af_init);
           module_exit(af_exit);
           AFEOF
