@@ -873,7 +873,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.16");
+          MODULE_VERSION("3.17");
 
           #define AF_MAX_GUARD 16
 
@@ -897,8 +897,35 @@ jobs:
            * 默认 0x3fd = 0x3ff 去掉 bit1。
            * blkdev_write_iter 这一路关掉，理由见 pre_bwrite 上方注释。
            */
+          /*
+           * 参数面的写权限。
+           *
+           * module_param(..., 0644) 只做文件权限检查，任何一个拿到 root 的进程都能
+           *   echo 1 > /sys/module/af_guard_kmod/parameters/bypass
+           * 把整套拦截关掉再删目录 —— 这是 v3.16 上仍存在的最大一条绕过路径。
+           * 所以带破坏性的参数一律走 module_param_cb，落值前过一遍 guard_write_allowed()：
+           * 只有 afd 本体（exe 落在 <moddir>/bin/afd）和已登记的 guard pid 能写；
+           * 守护没起来（cnt<=0）时仍然放行，那是卸载 / 救援流程，不能把自己锁死。
+           */
+          static bool guard_write_allowed(void);
+
+          static int af_guarded_set(const char *val, const struct kernel_param *kp)
+          {
+          	if (!guard_write_allowed()) {
+          		pr_warn_ratelimited("antiformat: param %s write denied pid %d (%s)\n",
+          				    kp->name, current->pid, current->comm);
+          		return -EPERM;
+          	}
+          	return param_set_uint(val, kp);
+          }
+
+          static const struct kernel_param_ops af_guarded_ops = {
+          	.set = af_guarded_set,
+          	.get = param_get_uint,
+          };
+
           static uint route_mask = 0x3fd;
-          module_param(route_mask, uint, 0644);
+          module_param_cb(route_mask, &af_guarded_ops, &route_mask, 0644);
           MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x3f");
 
           /* 模块目录名，用于第 5 路判断 chattr 目标。afd 启动时可以改写。 */
@@ -912,7 +939,7 @@ jobs:
            * 加载，值自动回到 0。
            */
           static uint bypass;
-          module_param(bypass, uint, 0644);
+          module_param_cb(bypass, &af_guarded_ops, &bypass, 0644);
           MODULE_PARM_DESC(bypass, "1 = let the module dir be unlinked/renamed (uninstall path)");
 
           /*
@@ -2013,6 +2040,20 @@ jobs:
           	rcu_read_lock();
           	hit = dentry_in_moddir(filp->f_path.dentry) ||
           	      dentry_in_afdir(filp->f_path.dentry);
+          	/*
+          	 * hardlink 绕过：把受保护文件在模块目录外建一个硬链接，
+          	 *   ln /data/adb/modules/fontpkg/module.prop /data/local/x
+          	 *   chattr -i /data/local/x
+          	 * 路径判定看到的是 /data/local/x，不命中，i 位照样被拆。
+          	 * 受保护文件正常只有 1 个链接，一旦出现多链接就当拆锁处理。
+          	 * 只作用于"正在拆 immutable"的那一步，加锁（flags 含 IMMUTABLE）
+          	 * 在上面已经早退，不受影响。
+          	 */
+          	if (!hit) {
+          		struct inode *ino = d_backing_inode(filp->f_path.dentry);
+          		if (ino && ino->i_nlink > 1 && (ino->i_flags & S_IMMUTABLE))
+          			hit = true;
+          	}
           	rcu_read_unlock();
 
           	if (!hit)
@@ -2706,7 +2747,7 @@ jobs:
           static bool af_stopping;
           static struct delayed_work af_chk;
 
-          module_param(tamper_action, uint, 0444);
+          module_param_cb(tamper_action, &af_guarded_ops, &tamper_action, 0644);
           MODULE_PARM_DESC(tamper_action, "on hook tamper: 0=panic 1=freeze 2=rearm");
 
           static bool af_hook_alive(int i)
@@ -3025,7 +3066,6 @@ jobs:
 
           module_init(af_init);
           module_exit(af_exit);
-
           AFEOF
           echo 'obj-m += af_guard_kmod.o' > "$WORKDIR/antiformat_kmod/Kbuild"
           export PATH="$WORKDIR/kernel_workspace/clang18/bin:$PATH"
@@ -3041,23 +3081,30 @@ jobs:
               cp -f out/vmlinux.symvers out/Module.symvers
             else
               make -j$(nproc) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
-                CC="clang" LD="ld.lld" HOSTLD=ld.lld O=out vmlinux.symvers
+                CC="clang" LD="ld.lld" HOSTLD=ld.lld O=out vmlinux
               cp -f out/vmlinux.symvers out/Module.symvers
             fi
           fi
           echo "Module.symvers 行数: $(wc -l < out/Module.symvers)"
                     echo "=== 树内 drivers/af_guard（标准 obj-m 流程）==="
+          # 缓存里可能留着上一轮的 af_guard 产物；faketime 固定会让 make 误判 up-to-date，
+          # 所以先把两处产物删干净，保证每次都用当前源码重编
+          rm -rf out/drivers/af_guard
           rm -rf drivers/af_guard
           mkdir -p drivers/af_guard
           cp "$WORKDIR/antiformat_kmod/af_guard_kmod.c" drivers/af_guard/
           echo 'obj-m += af_guard_kmod.o' > drivers/af_guard/Makefile
           grep -q "af_guard" drivers/Makefile || echo 'obj-m += af_guard/' >> drivers/Makefile
           tail -3 drivers/Makefile
-          # 复用与 Image 完全相同的 wrapper，避免 .cmd 失效导致整树重编
+          # 只编 af_guard 一个目录（M= 外部模块路径），省掉全树 modules 扫描；失败再回退全树
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
                CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
+               KCFLAGS+=-O2 KCFLAGS+=-Wno-error M=drivers/af_guard modules \
+          || make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+               CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out \
                KCFLAGS+=-O2 KCFLAGS+=-Wno-error modules
-          cp out/drivers/af_guard/af_guard_kmod.ko "$WORKDIR/"
+          cp -f out/drivers/af_guard/af_guard_kmod.ko "$WORKDIR/" 2>/dev/null \
+            || cp -f drivers/af_guard/af_guard_kmod.ko "$WORKDIR/"
           echo "=== 产物信息 ==="
           modinfo "$WORKDIR/af_guard_kmod.ko" | grep -E "vermagic|version|depends|description"
           ls -l "$WORKDIR/af_guard_kmod.ko"
