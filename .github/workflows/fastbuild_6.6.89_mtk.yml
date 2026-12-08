@@ -788,6 +788,14 @@ jobs:
           module_param(bypass, uint, 0644);
           MODULE_PARM_DESC(bypass, "1 = let the module dir be unlinked/renamed (uninstall path)");
 
+          /*
+           * 自检开关与动作。声明放在这里而不是跟 selfcheck 代码放一起，是因为
+           * status_get() 在文件前部就要读它们，C 不允许先用后声明。
+           */
+          static uint armed;
+          static uint tamper_action;
+          static atomic_long_t tamper_hits = ATOMIC_LONG_INIT(0);
+
           static int guard_pids[AF_MAX_GUARD];
           static char guard_comm[AF_MAX_GUARD][TASK_COMM_LEN];
           static int guard_pid_cnt;
@@ -1725,9 +1733,6 @@ jobs:
           static bool af_snap_ok[ARRAY_SIZE(af_hook_tab)];
           static int af_bad_rounds;
           static bool af_stopping;
-          static uint armed;
-          static uint tamper_action;
-          static atomic_long_t tamper_hits = ATOMIC_LONG_INIT(0);
           static struct delayed_work af_chk;
 
           module_param(tamper_action, uint, 0444);
