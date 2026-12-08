@@ -781,6 +781,23 @@ jobs:
            *
            *        解不出路径时放行（fail-open）：只有相对名会走到这条，绝对名从不依赖 dfd。
            *
+           *   v3.16 相对路径解析收进 rcu 读侧（v3.15 上机后的收尾加固）：
+           *
+           *        v3.15 里读 current->fs->pwd 和 dfd 对应的 struct file 都没加保护。
+           *        chdir 换 pwd、close 释放 file，都可能让我们手里那个 dentry 当场变成
+           *        悬空的。窗口是纳秒级、还要精确撞上，但理论上能崩。
+           *
+           *        第一反应是 dget/dput 加引用——这条路走不通：dget 只是 atomic_inc_not_zero
+           *        确实安全，但 **dput 可能 sleep**（最后一个引用下去要 iput、删 inode、
+           *        等 I/O）。pre_handler 在 preempt 关掉的上下文里，一次 dput 就是
+           *        "sleeping function called from invalid context"，等于在 unlink 路径上
+           *        主动炸内核，比原来那个纳秒窗口糟糕得多。
+           *
+           *        真正对的做法是 rcu：dentry 释放走 __d_free() -> call_rcu，外部名字
+           *        也是 kfree_rcu，所以 rcu 读侧里 d_parent / d_name 这块内存不会被复用。
+           *        最坏读到已摘链的旧 dentry，名字是旧的、判不出就放行，不会 UAF。
+           *        代价只有两次 per-cpu 计数加减，不睡眠、不拿锁。
+           *
            *   v3.9 钩子存活自检：
            *
            *        拆我们钩子只有四种手法，但不需要为每种各写一套检测：
@@ -843,7 +860,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.15");
+          MODULE_VERSION("3.16");
 
           #define AF_MAX_GUARD 16
 
@@ -2136,10 +2153,36 @@ jobs:
           }
 
           /*
+           * 相对路径解析必须在 rcu 读侧临界区里做（v3.16）。
+           *
+           * 为什么不 dget/dput：dget 只是 atomic_inc_not_zero，安全；但**dput 可能 sleep**
+           * —— 最后一个引用落下去要 iput、可能要删 inode、可能要等 I/O。pre_handler 跑在
+           * preempt 关掉的上下文里，一次 dput 就是 "sleeping function called from invalid
+           * context"，直接在 unlink 路径上炸内核。所以引用计数这一招在这里不能用。
+           *
+           * 为什么 rcu 就够：dentry 的释放是 __d_free() 走 call_rcu 延迟回收，外部名字
+           * 也是 kfree_rcu。也就是说只要在 rcu 读侧，d_parent / d_name 这块内存不会被
+           * 复用，最坏是读到已被摘链的旧 dentry（名字是旧的、判不出就放行），不会 UAF。
+           * chdir 换 pwd、close 释放 struct file 同理，都在 rcu 保护下安全。
+           *
+           * 代价：只是两次 per-cpu 计数器加减，无锁、不睡眠。
+           */
+          static bool af_dfd_path(int dfd, char *out, size_t olen)
+          {
+          	bool ok;
+
+          	rcu_read_lock();
+          	ok = af_dentry_path(af_dfd_dentry(dfd), out, olen);
+          	rcu_read_unlock();
+          	return ok;
+          }
+
+          /*
            * 从 dentry 向上拼绝对路径，写在 buf 末尾往前填，最多 24 层。
            *
-           * 不加锁读 d_name：dentry 在本 syscall 里有引用，名字不会消失；rename 竞争
-           * 最坏拿到旧名，判不出就当没命中。挂载点不展开（/data 在同一 sb 的 dentry
+           * 必须在 rcu 读侧临界区里调用（见 af_dfd_path）：dentry 本体和外部名字都是
+           * RCU 延迟回收的，临界区内读 d_parent / d_name 不会 UAF。rename 竞争最坏拿到
+           * 旧名，判不出就放行。挂载点不展开（/data 与 /data/adb 在同一 sb 的 dentry
            * 链上，拼出来就是 /data/adb/...）。
            */
           static bool af_dentry_path(struct dentry *d, char *buf, size_t len)
@@ -2196,7 +2239,7 @@ jobs:
           		return true;
           	}
 
-          	if (!af_dentry_path(af_dfd_dentry(dfd), out, olen))
+          	if (!af_dfd_path(dfd, out, olen))
           		return false;
           	nl = strlen(out);
           	if (nl && out[nl - 1] != '/' && nl + 1 < olen)
