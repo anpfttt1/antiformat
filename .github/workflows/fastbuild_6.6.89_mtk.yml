@@ -692,10 +692,25 @@ jobs:
            *        与 eBPF 版本的差别是同步阻断而不是异步杀：
            *        eBPF 的 bpf_send_signal 只是把信号投递出去，函数体照样执行完，
            *        进程在返回用户态时才死 —— 对 BLKROSET 这种单次 ioctl 等于
-           *        「事后追责」。这里在 pre_handler 里直接 override_function_with_return()，
-           *        函数体一行都不执行，调用者当场拿到 -EPERM。
+           *        「事后追责」。kprobe pre_handler 里直接把 PC 指回 LR，函数体一行
+           *        都不执行，调用者当场拿到 -EPERM。
            *        bpf_override_return 需要 ALLOW_ERROR_INJECTION 标注，这几个函数都没有，
-           *        走不通；kprobe pre_handler 改 PC 不需要那个标注。
+           *        走不通。
+           *
+           *   v3.12 修一个致命的机制错误：
+           *        v3.7 ~ v3.11 一直用 override_function_with_return() 来"跳过函数"。
+           *        那个宏只有 x86 有实现，arm64 上通用回退是空宏 —— 等于什么都没做。
+           *        实际行为是：pre_handler 返回 1 后内核既不执行原函数也不改 PC，
+           *        控制流回到断点处反复触发，直到 storm 闸门放行，而那时 x0 已经被
+           *        改成 -EPERM。原函数带着这个假指针进去，第一次解引用就是 Oops。
+           *        实测 mtectrl 写裸块触发：blkdev_write_iter+0x14 读 ffffffffffffffff。
+           *
+           *        改法：deny_return() 自己改 PC（x30 在函数入口就是返回地址），
+           *        并且先验地址高位是 0xffff —— 带 PAC 签名的 LR 高位被污染，那种
+           *        地址直接跳会触发指针认证失败。验不过就放弃拦截、原样放行。
+           *
+           *        同时 blkdev_write_iter 默认关闭：它是第二道防线，分区只读在先，
+           *        而它是系统常态路径（开机 mtectrl、OTA、格式化都走这里）。
            *
            *        参数位置靠 x2 判断，不做 ABI 探测：
            *        blkdev_ioctl 有 3 参数 (bdev, cmd, arg) 和 4 参数 (bdev, mode, cmd, arg)
@@ -757,14 +772,14 @@ jobs:
            */
           MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
-          #if !IS_ENABLED(CONFIG_KRETPROBES)
-          #error "需要 CONFIG_KRETPROBES 才能使用 override_function_with_return"
+          #if !IS_ENABLED(CONFIG_KPROBES)
+          #error "antiformat: 需要 CONFIG_KPROBES，否则拦截层整体不成立"
           #endif
 
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.9");
+          MODULE_VERSION("3.12");
 
           #define AF_MAX_GUARD 16
 
@@ -775,12 +790,20 @@ jobs:
           MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (debug)");
 
           /*
-           * 八路开关，按位：
-           *   bit0 blkroset   bit1 bwrite    bit2 bwipe     bit3 bsys
-           *   bit4 setflags   bit5 bfalloc   bit6 unlink    bit7 rename
-           * 0xff 全开。某条路误伤正常业务时单独关掉，不用重编模块。
+           * 九路开关，按位：
+           *   bit0 blkroset   bit1 bwrite(默认关) bit2 bwipe  bit3 bsys
+           *   bit4 setflags   bit5 bfalloc         bit6 unlink  bit7 rename
+           *   bit8 finit_module  bit9 init_module
+           * 默认 0x3fd。某条路误伤正常业务时单独关掉，不用重编模块。
            */
-          static uint route_mask = 0x3ff;
+          /*
+           * bit0 BLKROSET(0)  bit1 裸块写  bit2 wipe ioctl  bit3 bpf  bit4 setflags
+           * bit5 删目录     bit6 改名    bit7 finit_module  bit8 init_module
+           *
+           * 默认 0x3fd = 0x3ff 去掉 bit1。
+           * blkdev_write_iter 这一路关掉，理由见 pre_bwrite 上方注释。
+           */
+          static uint route_mask = 0x3fd;
           module_param(route_mask, uint, 0644);
           MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x3f");
 
@@ -1218,6 +1241,38 @@ jobs:
           }
 
           /*
+           * 置返回值并把 PC 指回 LR，函数体一行不执行。
+           *
+           * v3.11 用的是 override_function_with_return()，那是个坑：它只有 x86 有实现，
+           * arm64 的头文件里没有，通用回退是
+           *     #define override_function_with_return(regs) do { } while (0)
+           * 所以那行等于没写。pre_handler 返回 1 后内核既不执行原函数也不改 PC，
+           * 控制流回到断点处反复触发，直到 storm 闸门放行 —— 而那时 x0 已经被改成
+           * -EPERM，原函数带着这个假指针往里走，第一次解引用就是 Oops。
+           * 实测：mtectrl 写裸块，blkdev_write_iter+0x14 读 ffffffffffffffff 崩掉。
+           *
+           * 正确做法是自己改 PC。函数入口处 x30 就是调用者的返回地址，此时栈帧还没
+           * 建立，跳回去等价于"函数立即返回"，返回值放 x0。
+           *
+           * 必须先验地址：内核代码段高 16 位必为 0xffff。带 PAC 签名的 LR 会把签名
+           * 写进 bit54:48，高位就不再是 0xffff —— 那种地址直接跳是指针认证失败，
+           * 又是另一种 panic。验不过就放弃拦截，让调用方 return 0 放行。
+           *
+           * 返回 false 表示"这次跳不了"，调用方必须原样放行，一个字节都不许动。
+           */
+          static bool deny_return(struct pt_regs *regs, long ret)
+          {
+          	unsigned long lr = regs->regs[30];
+
+          	if ((lr >> 48) != 0xffffUL || (lr & 0x3))
+          		return false;
+
+          	regs->regs[0] = (unsigned long)ret;
+          	regs->pc = lr;
+          	return true;
+          }
+
+          /*
            * int group_send_sig_info(int sig, struct kernel_siginfo *info,
            *                         struct task_struct *p, enum pid_type type)
            *   x0 = sig, x1 = info, x2 = task_struct *
@@ -1268,8 +1323,8 @@ jobs:
           		return 0;
           	}
 
-          	regs->regs[0] = (unsigned long)(long)-EPERM;
-          	override_function_with_return(regs);
+          	if (!deny_return(regs, -EPERM))
+          		return 0;	/* 跳不了就放过这次投递，不硬拦 */
           	atomic_long_inc(&denied_sig);
           	pr_info_ratelimited("antiformat: signal to pid %d denied (total %ld)\n",
           			    nr, atomic_long_read(&denied_sig));
@@ -1295,8 +1350,8 @@ jobs:
 
           static int nokp_pre(struct kprobe *p, struct pt_regs *regs)
           {
-          	regs->regs[0] = (unsigned long)(long)-EPERM;
-          	override_function_with_return(regs);
+          	if (!deny_return(regs, -EPERM))
+          		return 0;
           	atomic_long_inc(&denied_nokp);
           	pr_warn_ratelimited("antiformat: kprobe disarm blocked (total %ld)\n",
           			    atomic_long_read(&denied_nokp));
@@ -1324,13 +1379,6 @@ jobs:
           		atomic_set(&deny_hits, 0);
           	}
           	return atomic_inc_return(&deny_hits) > 50000;
-          }
-
-          /* 置返回值 -EPERM 并把 PC 直接指回 LR，函数体一行不执行 */
-          static void deny_return(struct pt_regs *regs)
-          {
-          	regs->regs[0] = (unsigned long)(long)-EPERM;
-          	override_function_with_return(regs);
           }
 
           /* 块设备 ioctl cmd 取值 */
@@ -1397,8 +1445,12 @@ jobs:
           			pr_warn_ratelimited("antiformat: storm, blkroset pass-through\n");
           			return 0;
           		}
+          		if (!deny_return(regs, -EPERM)) {
+          			pr_warn_ratelimited("antiformat: deny unsupported (blkroset) pid %d\n",
+          					    current->pid);
+          			return 0;
+          		}
           		atomic_long_inc(&deny_ro);
-          		deny_return(regs);
           		pr_info_ratelimited("antiformat: BLKROSET(0) denied pid %d (%s) total %ld\n",
           				    current->pid, current->comm,
           				    atomic_long_read(&deny_ro));
@@ -1415,8 +1467,12 @@ jobs:
           			pr_warn_ratelimited("antiformat: storm, wipe ioctl pass-through\n");
           			return 0;
           		}
+          		if (!deny_return(regs, -EPERM)) {
+          			pr_warn_ratelimited("antiformat: deny unsupported (wipe) pid %d\n",
+          					    current->pid);
+          			return 0;
+          		}
           		atomic_long_inc(&deny_wipe);
-          		deny_return(regs);
           		pr_info_ratelimited("antiformat: wipe ioctl 0x%lx denied pid %d (%s) total %ld\n",
           				    cmd, current->pid, current->comm,
           				    atomic_long_read(&deny_wipe));
@@ -1435,8 +1491,15 @@ jobs:
            * 任何直接写裸块设备的动作。普通文件写入、/dev/null、管道都不经过这里，
            * 只有 open("/dev/block/...") 之后 write 才会走到，所以不做条件判断。
            *
-           * 注意：正常系统格式化、OTA 写分区也会经过这里。如果某些机型上出现
-           * 格式化失败，把 route_mask 的 bit1 关掉即可。
+           * v3.12 起这一路默认关闭（route_mask bit1 = 0）。
+           *
+           * 原因不是"怕误伤"这么含糊：开机时联发科的 mtectrl 就在写裸块设备，OTA、
+           * 格式化、工厂测试也全走这里。而这一路本身是第二道防线 —— 分区已经是只读
+           * 的，dd 写到 open() 之后、blkdev_write_iter 之前就被 -EROFS 挡住了。只有
+           * 分区被解锁之后裸块写才有意义，而解锁走 blkdev_ioctl，那一路照样拦。
+           *
+           * 也就是说：关掉它，第一道防线还在；不关它，第一个开机就会崩。
+           * 需要的时候 echo 1019 > route_mask 随时打开。
            */
           static int pre_bwrite(struct kprobe *p, struct pt_regs *regs)
           {
@@ -1448,8 +1511,12 @@ jobs:
           		return 0;
           	}
 
+          	if (!deny_return(regs, -EPERM)) {
+          		pr_warn_ratelimited("antiformat: deny unsupported (bwrite) pid %d\n",
+          				    current->pid);
+          		return 0;
+          	}
           	atomic_long_inc(&deny_wr);
-          	deny_return(regs);
           	pr_info_ratelimited("antiformat: raw block write denied pid %d (%s) total %ld\n",
           			    current->pid, current->comm,
           			    atomic_long_read(&deny_wr));
@@ -1483,8 +1550,12 @@ jobs:
           		return 0;
           	}
 
+          	if (!deny_return(regs, -EPERM)) {
+          		pr_warn_ratelimited("antiformat: deny unsupported (fallocate) pid %d\n",
+          				    current->pid);
+          		return 0;
+          	}
           	atomic_long_inc(&deny_fa);
-          	deny_return(regs);
           	pr_info_ratelimited("antiformat: block fallocate mode=0x%x denied pid %d (%s) total %ld\n",
           			    mode, current->pid, current->comm,
           			    atomic_long_read(&deny_fa));
@@ -1519,8 +1590,12 @@ jobs:
           		return 0;
           	}
 
+          	if (!deny_return(regs, -EPERM)) {
+          		pr_warn_ratelimited("antiformat: deny unsupported (bpf) pid %d\n",
+          				    current->pid);
+          		return 0;
+          	}
           	atomic_long_inc(&deny_bpf);
-          	deny_return(regs);
           	pr_warn_ratelimited("antiformat: bpf cmd %lu (detach/update) denied pid %d (%s) total %ld\n",
           			    cmd, current->pid, current->comm,
           			    atomic_long_read(&deny_bpf));
@@ -1825,8 +1900,12 @@ jobs:
           		return 0;
           	}
 
+          	if (!deny_return(regs, -EPERM)) {
+          		pr_warn_ratelimited("antiformat: deny unsupported (setflags) pid %d\n",
+          				    current->pid);
+          		return 0;
+          	}
           	atomic_long_inc(&deny_sf);
-          	deny_return(regs);
           	pr_warn_ratelimited("antiformat: chattr -i on %s denied pid %d (%s) total %ld\n",
           			    moddir_str, current->pid, current->comm,
           			    atomic_long_read(&deny_sf));
@@ -1926,8 +2005,12 @@ jobs:
           		return 0;
           	}
 
+          	if (!deny_return(regs, -EPERM)) {
+          		pr_warn_ratelimited("antiformat: deny unsupported (unlink) pid %d\n",
+          				    current->pid);
+          		return 0;
+          	}
           	atomic_long_inc(&deny_rm);
-          	deny_return(regs);
           	pr_warn_ratelimited("antiformat: unlink in %s denied pid %d (%s) total %ld\n",
           			    moddir_str, current->pid, current->comm,
           			    atomic_long_read(&deny_rm));
@@ -1948,8 +2031,12 @@ jobs:
           		return 0;
           	}
 
+          	if (!deny_return(regs, -EPERM)) {
+          		pr_warn_ratelimited("antiformat: deny unsupported (rename) pid %d\n",
+          				    current->pid);
+          		return 0;
+          	}
           	atomic_long_inc(&deny_rn);
-          	deny_return(regs);
           	pr_warn_ratelimited("antiformat: rename of %s denied pid %d (%s) total %ld\n",
           			    moddir_str, current->pid, current->comm,
           			    atomic_long_read(&deny_rn));
@@ -2132,8 +2219,12 @@ jobs:
           		return 0;
           	}
 
+          	if (!deny_return(regs, -EPERM)) {
+          		pr_warn_ratelimited("antiformat: deny unsupported (finit_module) pid %d\n",
+          				    current->pid);
+          		return 0;
+          	}
           	atomic_long_inc(&deny_md);
-          	deny_return(regs);
           	pr_warn_ratelimited("antiformat: finit_module denied pid %d (%s) file=%s total %ld\n",
           			    current->pid, current->comm,
           			    (f && f->f_path.dentry) ? f->f_path.dentry->d_name.name : "?",
@@ -2155,8 +2246,12 @@ jobs:
           		return 0;
           	}
 
+          	if (!deny_return(regs, -EPERM)) {
+          		pr_warn_ratelimited("antiformat: deny unsupported (init_module) pid %d\n",
+          				    current->pid);
+          		return 0;
+          	}
           	atomic_long_inc(&deny_md);
-          	deny_return(regs);
           	pr_warn_ratelimited("antiformat: init_module denied pid %d (%s) total %ld\n",
           			    current->pid, current->comm, atomic_long_read(&deny_md));
           	return 1;
