@@ -740,6 +740,22 @@ jobs:
            *        垃圾大数，af_file_from_fd() 必然返 NULL，于是变成无条件拦 ——
            *        方向上是过拦不是漏拦，但会连厂商模块一起挡掉。修完是正常白名单。
            *
+           *   v3.14 删除/改名三路改挂 VFS 内部函数（v3.13 上机实测继续发现）：
+           *
+           *        v3.13 修完参数取值后，mv 和 rmdir 能拦住，unlink 命令也能拦住，
+           *        但 rm 和 find -delete 仍然把文件删得干干净净：
+           *            rm -f /data/adb/modules/fontpkg/t3      -> rc=0，文件消失
+           *            find $D -name t2 -delete                -> rc=0，文件消失
+           *            toybox unlink /data/adb/modules/.../t1  -> EPERM，文件还在
+           *        也就是说 __arm64_sys_unlinkat 这个入口并不是所有删除的必经之路。
+           *
+           *        改挂 do_unlinkat / do_rmdir / do_renameat2：VFS 内部所有删除、
+           *        改名都要经过它们，参数是 struct filename *，name->name 已经是
+           *        内核态字符串，连 copy_from_user 都省了。
+           *
+           *        顺带合并：renameat 和 renameat2 共用 do_renameat2，一个钩子覆盖
+           *        两条 syscall，原来的 kp_rn2 整条删掉。
+           *
            *   v3.9 钩子存活自检：
            *
            *        拆我们钩子只有四种手法，但不需要为每种各写一套检测：
@@ -800,7 +816,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.13");
+          MODULE_VERSION("3.14");
 
           #define AF_MAX_GUARD 16
 
@@ -1965,14 +1981,22 @@ jobs:
           /*
            * 第 7/8 路：模块目录自身的防删、防改名
            *
-           *   __arm64_sys_unlinkat(dfd, pathname, flag)          x0 x1 x2
-           *   __arm64_sys_rmdir(dfd, pathname)                   x0 x1
-           *   __arm64_sys_renameat(olddfd, old, newdfd, new)     x0 x1 x2 x3
-           *   __arm64_sys_renameat2(同上, flags)                  x0..x4
+           *   do_unlinkat (dfd, struct filename *name)              x0 x1
+           *   do_rmdir    (dfd, struct filename *name)              x0 x1
+           *   do_renameat2(olddfd, *from, newdfd, *to, flags)       x0..x4
+           *
+           * 为什么不挂 __arm64_sys_unlinkat 这类 syscall 包装函数（v3.13 实测）：
+           * toybox 的 unlink 命令会被那个入口拦住，但同一台机器上 rm 和 find -delete
+           * 用同样一条 unlinkat 语义却删得干干净净（rc=0，文件消失，计数不动）。
+           * 用户态到底怎么绕过的没有继续追 —— 既然 VFS 内部所有删除都必须经过
+           * do_unlinkat，直接挂在这里，上面怎么调都躲不掉。
+           *
+           * name->name 是内核已经拷好的字符串，不用再 copy_from_user，也不存在
+           * 用户指针失效的问题，比原来在 syscall 入口读用户内存更稳。
            *
            * 攻击链：rm -rf /data/adb/modules/<moddir> 再重启，模块不加载，防护归零。
            * immutable 位只是提高门槛 —— chattr -i 已被第 5 路拦，但"删目录"本身
-           * 不过 setflags。这里在 syscall 入口读一眼用户态路径，前缀命中就 -EPERM。
+           * 不过 setflags。
            *
            * 局限（已知，不打算补）：pathname 是相对路径时（先 cd 进去再 rm .）判不出
            * 目录 —— dfd 解析要 walk 路径树，pre_handler 里不能 sleep。绝对路径全覆盖。
@@ -1983,54 +2007,42 @@ jobs:
           #define AF_MOD_PREFIX "/data/adb/modules/"
           #define AF_AF_PREFIX  "/data/adb/.af"
 
-          static bool path_hits_moddir(const char __user *upath)
+          static bool path_hits_moddir(const char *path)
           {
-          	char buf[96];
           	size_t plen = sizeof(AF_MOD_PREFIX) - 1;
           	int nlen = (int)strlen(moddir_str);
-          	size_t need;
 
-          	if (!upath || nlen <= 0)
-          		return false;
-
-          	need = plen + (size_t)nlen;
-          	if (need + 1 >= sizeof(buf))
+          	if (!path || nlen <= 0)
           		return false;
 
           	/* 多读一字节：确认后面是 '/' 还是结束符，避免 fontpkg2 之类的误中 */
-          	if (copy_from_user_nofault(buf, upath, need + 1))
+          	if (strncmp(path, AF_MOD_PREFIX, plen))
           		return false;
-
-          	if (memcmp(buf, AF_MOD_PREFIX, plen))
+          	if (strncmp(path + plen, moddir_str, (size_t)nlen))
           		return false;
-          	if (memcmp(buf + plen, moddir_str, (size_t)nlen))
-          		return false;
-          	if (buf[need] != '/' && buf[need] != 0)
+          	if (path[plen + (size_t)nlen] != '/' && path[plen + (size_t)nlen] != 0)
           		return false;
 
           	return true;
           }
 
           /* .af 目录：清单、备份、白名单、脚本全在这里，删掉等于拆掉整套凭据 */
-          static bool path_hits_af(const char __user *upath)
+          static bool path_hits_af(const char *path)
           {
-          	char buf[64];
           	size_t plen = sizeof(AF_AF_PREFIX) - 1;
 
-          	if (!upath)
+          	if (!path)
           		return false;
-          	if (copy_from_user_nofault(buf, upath, plen + 1))
+          	if (strncmp(path, AF_AF_PREFIX, plen))
           		return false;
-          	if (memcmp(buf, AF_AF_PREFIX, plen))
-          		return false;
-          	if (buf[plen] != '/' && buf[plen] != 0)
+          	if (path[plen] != '/' && path[plen] != 0)
           		return false;
 
           	return true;
           }
 
           /* 两个路径任一落在模块目录下就进入拦截；白名单先于匹配 */
-          static bool moddir_op_allowed(const char __user *p1, const char __user *p2)
+          static bool moddir_op_allowed(const char *p1, const char *p2)
           {
           	if (READ_ONCE(bypass))
           		return true;
@@ -2042,12 +2054,22 @@ jobs:
           	return false;
           }
 
+          /*
+           * do_unlinkat(int dfd, struct filename *name)
+           * do_rmdir  (int dfd, struct filename *name)
+           *   x0 = dfd, x1 = struct filename *
+           *   name->name 是内核态字符串（原始路径，绝对/相对都原样保留）
+           */
           static int pre_unlink(struct kprobe *p, struct pt_regs *regs)
           {
-          	const char __user *path = (const char __user *)af_sysarg(regs, 1);
+          	struct filename *nm = (struct filename *)regs->regs[1];
+          	const char *path;
 
           	if (!(READ_ONCE(route_mask) & 0x40))
           		return 0;
+          	if (!nm || IS_ERR(nm))
+          		return 0;
+          	path = nm->name;
           	if (moddir_op_allowed(path, NULL))
           		return 0;
           	if (deny_storm()) {
@@ -2067,10 +2089,17 @@ jobs:
           	return 1;
           }
 
+          /*
+           * do_renameat2(int olddfd, struct filename *from, int newdfd,
+           *              struct filename *to, unsigned int flags)
+           *   x1 = from, x3 = to。renameat 也走这里（flags=0），一个钩子覆盖两条 syscall。
+           */
           static int pre_rename(struct kprobe *p, struct pt_regs *regs)
           {
-          	const char __user *oldp = (const char __user *)af_sysarg(regs, 1);
-          	const char __user *newp = (const char __user *)af_sysarg(regs, 3);
+          	struct filename *ofn = (struct filename *)regs->regs[1];
+          	struct filename *nfn = (struct filename *)regs->regs[3];
+          	const char *oldp = (ofn && !IS_ERR(ofn)) ? ofn->name : NULL;
+          	const char *newp = (nfn && !IS_ERR(nfn)) ? nfn->name : NULL;
 
           	if (!(READ_ONCE(route_mask) & 0x80))
           		return 0;
@@ -2101,7 +2130,6 @@ jobs:
           static struct kprobe kp_unl;
           static struct kprobe kp_rmd;
           static struct kprobe kp_rna;
-          static struct kprobe kp_rn2;
           static struct kprobe kp_fmod;
           static struct kprobe kp_imod;
 
@@ -2415,7 +2443,7 @@ jobs:
           static struct kprobe *const af_hook_tab[] = {
           	&kp_sig, &kp_nokp,
           	&kp_bio, &kp_bwr, &kp_bfa, &kp_bpf, &kp_sfl,
-          	&kp_unl, &kp_rmd, &kp_rna, &kp_rn2,
+          	&kp_unl, &kp_rmd, &kp_rna,
           	&kp_fmod, &kp_imod,
           };
 
@@ -2669,11 +2697,22 @@ jobs:
           	af_hook("__sys_bpf",          &kp_bpf, pre_bsys,     "bsys",    &bpf_ok);
           	af_hook("do_vfs_ioctl",       &kp_sfl, pre_setflags, "setflags", &sfl_ok);
 
-          	/* ---- 第 7/8 路：模块目录自身防删防改名 ---- */
-          	af_hook("__arm64_sys_unlinkat",  &kp_unl, pre_unlink, "unlinkat",  &unl_ok);
-          	af_hook("__arm64_sys_rmdir",     &kp_rmd, pre_unlink, "rmdir",     &rmd_ok);
-          	af_hook("__arm64_sys_renameat",  &kp_rna, pre_rename, "renameat",  &rna_ok);
-          	af_hook("__arm64_sys_renameat2", &kp_rn2, pre_rename, "renameat2", &rn2_ok);
+          	/*
+          	 * ---- 第 7/8 路：模块目录自身防删防改名 ----
+          	 *
+          	 * 挂 VFS 内部函数而不是 syscall 包装函数。实测（v3.13）：
+          	 * toybox 的 unlink 命令会被 __arm64_sys_unlinkat 钩子拦住，
+          	 * 但同版本的 rm 和 find -delete 绕过去了 —— 说明它们走的调用路径
+          	 * 到不了那个包装函数入口。do_unlinkat 是 VFS 里所有删除的唯一出口，
+          	 * 换到这里之后用户态怎么调都躲不开。
+          	 *
+          	 * renameat 和 renameat2 共用 do_renameat2，一个钩子覆盖两条 syscall，
+          	 * rn2_ok 直接跟着 rna_ok 走。
+          	 */
+          	af_hook("do_unlinkat",  &kp_unl, pre_unlink, "unlinkat",  &unl_ok);
+          	af_hook("do_rmdir",     &kp_rmd, pre_unlink, "rmdir",     &rmd_ok);
+          	af_hook("do_renameat2", &kp_rna, pre_rename, "renameat",  &rna_ok);
+          	rn2_ok = rna_ok;
 
           	/* ---- 第 9/10 路：模块加载白名单 ---- */
           	af_dirs_reset();
@@ -2705,8 +2744,6 @@ jobs:
           		unregister_kprobe(&kp_imod);
           	if (fmod_ok)
           		unregister_kprobe(&kp_fmod);
-          	if (rn2_ok)
-          		unregister_kprobe(&kp_rn2);
           	if (rna_ok)
           		unregister_kprobe(&kp_rna);
           	if (rmd_ok)
