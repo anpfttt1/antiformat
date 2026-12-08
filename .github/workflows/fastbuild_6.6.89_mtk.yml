@@ -756,6 +756,31 @@ jobs:
            *        顺带合并：renameat 和 renameat2 共用 do_renameat2，一个钩子覆盖
            *        两条 syscall，原来的 kp_rn2 整条删掉。
            *
+           *   v3.15 相对路径补齐（v3.14 上机实测剩下的那个洞）：
+           *
+           *        v3.14 上机把绝对路径那一档全堵上了，实测：
+           *            toybox unlink /data/.../t1  -> EPERM，rm 计数 +1
+           *            rm -f /data/.../t2          -> EPERM，rm 计数 +1
+           *            busybox rm -f /data/.../t5  -> EPERM，rm 计数 +1
+           *            mv /data/.../t6 ...         -> EPERM，rn 计数 +1
+           *            rmdir /data/.../tmpx2       -> EPERM，rm 计数 +1
+           *            rm /data/local/t314.txt     -> rc=0，正常放行
+           *        但同一台机器上这两条仍然删得掉：
+           *            cd /data/adb/modules/fontpkg/tmpx && rm -f t3   -> rc=0
+           *            find /data/.../tmpx -name t4 -delete            -> rc=0
+           *        原因不是钩子没挂上，是传入的 name 是相对名（"t3"、"t4"），
+           *        真正的父目录在 dfd 里。v3.14 只看了 name，自然判不出。
+           *
+           *        修法两层：
+           *          1. af_full_path()：相对名 + dfd 拼回绝对路径。dfd 是 AT_FDCWD 就取
+           *             current->fs->pwd，否则按 fd 取 file->f_path.dentry，再从 dentry
+           *             向上走 24 层拼字符串（不 sleep，pre_handler 里能用）。
+           *          2. path_has_pair()：判断从"前缀比较"改成"逐段比较"，跳过 "."、
+           *             遇 ".." 退一级。原来 /data/adb/modules/./fontpkg 只是字符串不同，
+           *             VFS 解析出来是同一个目录，前缀比较会漏。
+           *
+           *        解不出路径时放行（fail-open）：只有相对名会走到这条，绝对名从不依赖 dfd。
+           *
            *   v3.9 钩子存活自检：
            *
            *        拆我们钩子只有四种手法，但不需要为每种各写一套检测：
@@ -794,6 +819,8 @@ jobs:
           #include <linux/rcupdate.h>
           #include <linux/limits.h>
           #include <linux/fs.h>
+          #include <linux/fs_struct.h>
+          #include <linux/fcntl.h>
           #include <linux/file.h>
           #include <linux/fdtable.h>
           #include <linux/dcache.h>
@@ -816,7 +843,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.14");
+          MODULE_VERSION("3.15");
 
           #define AF_MAX_GUARD 16
 
@@ -2006,38 +2033,178 @@ jobs:
            */
           #define AF_MOD_PREFIX "/data/adb/modules/"
           #define AF_AF_PREFIX  "/data/adb/.af"
+          #define AF_PATH_MAX   192
+
+          static struct file *af_file_from_fd(int fd);	/* 定义见 finit_module 一节 */
+
+          /* 段比较：按长度比，避免 path 里的段没有 NUL 结尾 */
+          static bool af_seg_eq(const char *s, size_t sl, const char *lit)
+          {
+          	size_t ll = strlen(lit);
+
+          	return sl == ll && !memcmp(s, lit, ll);
+          }
+
+          /*
+           * 逐段判定 path 中是否存在 "a/b" 连续两段。
+           *
+           * v3.15 改这里的原因：v3.14 用 strncmp 比前缀，/data/adb/modules/fontpkg
+           * 能中，但把 "." 插进去就废了 —— /data/adb/modules/./fontpkg 只是字符串
+           * 不同，VFS 解析出来是同一个目录。逐段比较跳过 "."、遇 ".." 退一级，
+           * 才是和 VFS 一致的做法。
+           *
+           * 先 strstr 做门禁：绝大多数 unlink 的路径里根本没有 moddir 这几个字，
+           * 直接返回，不进循环。
+           */
+          static bool path_has_pair(const char *path, const char *a, const char *b)
+          {
+          	const char *seg[16];
+          	size_t segl[16];
+          	int n = 0, i;
+          	const char *p;
+
+          	if (!path || path[0] != '/' || !strstr(path, b))
+          		return false;
+
+          	p = path;
+          	while (*p && n < 16) {
+          		const char *s;
+          		size_t l;
+
+          		while (*p == '/')
+          			p++;
+          		if (!*p)
+          			break;
+          		s = p;
+          		while (*p && *p != '/')
+          			p++;
+          		l = (size_t)(p - s);
+
+          		if (l == 1 && s[0] == '.')
+          			continue;
+          		if (l == 2 && s[0] == '.' && s[1] == '.') {
+          			if (n > 0)
+          				n--;
+          			continue;
+          		}
+          		seg[n] = s;
+          		segl[n] = l;
+          		n++;
+          	}
+
+          	for (i = 0; i + 1 < n; i++) {
+          		if (af_seg_eq(seg[i], segl[i], a) &&
+          		    af_seg_eq(seg[i + 1], segl[i + 1], b))
+          			return true;
+          	}
+          	return false;
+          }
 
           static bool path_hits_moddir(const char *path)
           {
-          	size_t plen = sizeof(AF_MOD_PREFIX) - 1;
           	int nlen = (int)strlen(moddir_str);
 
           	if (!path || nlen <= 0)
           		return false;
-
-          	/* 多读一字节：确认后面是 '/' 还是结束符，避免 fontpkg2 之类的误中 */
-          	if (strncmp(path, AF_MOD_PREFIX, plen))
-          		return false;
-          	if (strncmp(path + plen, moddir_str, (size_t)nlen))
-          		return false;
-          	if (path[plen + (size_t)nlen] != '/' && path[plen + (size_t)nlen] != 0)
-          		return false;
-
-          	return true;
+          	return path_has_pair(path, "modules", moddir_str) ||
+          	       path_has_pair(path, "modules_update", moddir_str);
           }
 
           /* .af 目录：清单、备份、白名单、脚本全在这里，删掉等于拆掉整套凭据 */
           static bool path_hits_af(const char *path)
           {
-          	size_t plen = sizeof(AF_AF_PREFIX) - 1;
+          	return path_has_pair(path, "adb", ".af");
+          }
 
-          	if (!path)
-          		return false;
-          	if (strncmp(path, AF_AF_PREFIX, plen))
-          		return false;
-          	if (path[plen] != '/' && path[plen] != 0)
-          		return false;
+          /*
+           * 取 dfd 指向的目录 dentry。AT_FDCWD 走 current->fs->pwd（6.5 起 fs_struct
+           * 只有一个 struct path pwd，不是旧的 dentry+mnt 两段）。
+           */
+          static struct dentry *af_dfd_dentry(int dfd)
+          {
+          	struct fs_struct *fs;
+          	struct file *f;
 
+          	if (dfd == AT_FDCWD) {
+          		fs = current->fs;
+          		return fs ? fs->pwd.dentry : NULL;
+          	}
+          	if (dfd < 0 || dfd > 0xffff)
+          		return NULL;
+          	f = af_file_from_fd(dfd);
+          	return f ? f->f_path.dentry : NULL;
+          }
+
+          /*
+           * 从 dentry 向上拼绝对路径，写在 buf 末尾往前填，最多 24 层。
+           *
+           * 不加锁读 d_name：dentry 在本 syscall 里有引用，名字不会消失；rename 竞争
+           * 最坏拿到旧名，判不出就当没命中。挂载点不展开（/data 在同一 sb 的 dentry
+           * 链上，拼出来就是 /data/adb/...）。
+           */
+          static bool af_dentry_path(struct dentry *d, char *buf, size_t len)
+          {
+          	char *p = buf + len - 1;
+          	int depth = 0;
+
+          	if (!d || len < 16)
+          		return false;
+          	*p = 0;
+
+          	while (d && depth < 24) {
+          		size_t nl = d->d_name.len;
+
+          		/* sb 根的名字是 "/"，跳过，上一层的 '/' 已经补过 */
+          		if (nl == 1 && d->d_name.name[0] == '/')
+          			break;
+          		if (nl == 0 || nl > 64)
+          			return false;
+          		if ((size_t)(p - buf) < nl + 2)
+          			return false;
+          		p -= nl;
+          		memcpy(p, d->d_name.name, nl);
+          		p--;
+          		*p = '/';
+          		if (d == d->d_parent)
+          			break;
+          		d = d->d_parent;
+          		depth++;
+          	}
+
+          	if (p == buf + len - 1)
+          		return false;
+          	memmove(buf, p, (size_t)(buf + len - 1 - p) + 1);
+          	return true;
+          }
+
+          /*
+           * 把 (dfd, name) 拼成绝对路径。绝对路径直接拷，相对路径先解 dfd。
+           * 解不出来就返回 false，调用方放行（fail-open：这一档只影响相对路径，
+           * 绝对路径从不依赖 dfd）。
+           */
+          static bool af_full_path(int dfd, const char *nm, char *out, size_t olen)
+          {
+          	size_t nl, ml;
+
+          	if (!nm || !*nm || olen < 16)
+          		return false;
+          	if (nm[0] == '/') {
+          		nl = strlen(nm);
+          		if (nl + 1 > olen)
+          			return false;
+          		memcpy(out, nm, nl + 1);
+          		return true;
+          	}
+
+          	if (!af_dentry_path(af_dfd_dentry(dfd), out, olen))
+          		return false;
+          	nl = strlen(out);
+          	if (nl && out[nl - 1] != '/' && nl + 1 < olen)
+          		out[nl++] = '/';
+          	ml = strlen(nm);
+          	if (nl + ml + 1 > olen)
+          		return false;
+          	memcpy(out + nl, nm, ml + 1);
           	return true;
           }
 
@@ -2058,18 +2225,28 @@ jobs:
            * do_unlinkat(int dfd, struct filename *name)
            * do_rmdir  (int dfd, struct filename *name)
            *   x0 = dfd, x1 = struct filename *
-           *   name->name 是内核态字符串（原始路径，绝对/相对都原样保留）
+           *   name->name 是内核态字符串，但可能是相对名（"t3"），必须配 dfd 拼成全路径
            */
           static int pre_unlink(struct kprobe *p, struct pt_regs *regs)
           {
+          	int dfd = (int)regs->regs[0];
           	struct filename *nm = (struct filename *)regs->regs[1];
+          	char buf[AF_PATH_MAX];
           	const char *path;
 
           	if (!(READ_ONCE(route_mask) & 0x40))
           		return 0;
-          	if (!nm || IS_ERR(nm))
+          	if (!nm || IS_ERR(nm) || !nm->name)
           		return 0;
-          	path = nm->name;
+
+          	if (nm->name[0] == '/') {
+          		path = nm->name;
+          	} else {
+          		if (!af_full_path(dfd, nm->name, buf, sizeof(buf)))
+          			return 0;
+          		path = buf;
+          	}
+
           	if (moddir_op_allowed(path, NULL))
           		return 0;
           	if (deny_storm()) {
@@ -2096,13 +2273,30 @@ jobs:
            */
           static int pre_rename(struct kprobe *p, struct pt_regs *regs)
           {
+          	int odfd = (int)regs->regs[0];
+          	int ndfd = (int)regs->regs[2];
           	struct filename *ofn = (struct filename *)regs->regs[1];
           	struct filename *nfn = (struct filename *)regs->regs[3];
-          	const char *oldp = (ofn && !IS_ERR(ofn)) ? ofn->name : NULL;
-          	const char *newp = (nfn && !IS_ERR(nfn)) ? nfn->name : NULL;
+          	char obuf[AF_PATH_MAX], nbuf[AF_PATH_MAX];
+          	const char *oldp = NULL;
+          	const char *newp = NULL;
 
           	if (!(READ_ONCE(route_mask) & 0x80))
           		return 0;
+
+          	if (ofn && !IS_ERR(ofn) && ofn->name) {
+          		if (ofn->name[0] == '/')
+          			oldp = ofn->name;
+          		else if (af_full_path(odfd, ofn->name, obuf, sizeof(obuf)))
+          			oldp = obuf;
+          	}
+          	if (nfn && !IS_ERR(nfn) && nfn->name) {
+          		if (nfn->name[0] == '/')
+          			newp = nfn->name;
+          		else if (af_full_path(ndfd, nfn->name, nbuf, sizeof(nbuf)))
+          			newp = nbuf;
+          	}
+
           	if (moddir_op_allowed(oldp, newp))
           		return 0;
           	if (deny_storm()) {
