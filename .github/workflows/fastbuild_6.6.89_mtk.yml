@@ -749,6 +749,14 @@ jobs:
           #include <linux/workqueue.h>
           #include <linux/irqflags.h>
 
+          /*
+           * GKI 把 VFS 内部符号收进私有命名空间，不声明 import 的话 modpost 直接报
+           * "uses symbol filp_open from namespace ... but does not import it"。
+           * af_dirs_load() 读 mod_dirs 要用 filp_open / kernel_read / filp_close，
+           * 显式声明后 modpost 放行，加载时内核按 namespace 匹配也认。
+           */
+          MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+
           #if !IS_ENABLED(CONFIG_KRETPROBES)
           #error "需要 CONFIG_KRETPROBES 才能使用 override_function_with_return"
           #endif
