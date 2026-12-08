@@ -2978,7 +2978,6 @@ jobs:
            */
 
           #include <linux/lsm_hooks.h>
-          #include <linux/mnt_idmapping.h>
 
           struct af_lsm_ent {
           	struct hlist_head *head;
@@ -3029,7 +3028,7 @@ jobs:
           		long imm;
           		unsigned long page;
 
-          		if (probe_kernel_read(&insn, (const void *)ia, sizeof(insn)))
+          		if (copy_from_kernel_nofault(&insn, (const void *)ia, sizeof(insn)))
           			return -EFAULT;
           		if ((insn & 0x9F000000) != 0x90000000)
           			continue;	/* 不是 ADRP */
@@ -3045,7 +3044,7 @@ jobs:
           			unsigned long t, v;
           			u32 a;
 
-          			if (probe_kernel_read(&a, (const void *)ja, sizeof(a)))
+          			if (copy_from_kernel_nofault(&a, (const void *)ja, sizeof(a)))
           				break;
           			if ((a & 0xFF000000) != 0x91000000)
           				continue;	/* 不是 64 位 ADD imm */
@@ -3055,7 +3054,7 @@ jobs:
           				    (((a >> 22) & 1) ? 12 : 0));
           			if (t < 0xffff000000000000UL || (t & 7))
           				continue;
-          			if (probe_kernel_read(&v, (const void *)t, sizeof(v)))
+          			if (copy_from_kernel_nofault(&v, (const void *)t, sizeof(v)))
           				continue;
           			if (v && v < 0xffff000000000000UL)
           				continue;
@@ -3078,7 +3077,7 @@ jobs:
           	return true;
           }
 
-          static int af_lsm_unlink(struct inode *dir, const struct dentry *dentry)
+          static int af_lsm_unlink(struct inode *dir, struct dentry *dentry)
           {
           	if (!(READ_ONCE(route_mask) & 0x40) || !af_lsm_guard())
           		return 0;
@@ -3091,7 +3090,7 @@ jobs:
           	return -EPERM;
           }
 
-          static int af_lsm_rmdir(struct inode *dir, const struct dentry *dentry)
+          static int af_lsm_rmdir(struct inode *dir, struct dentry *dentry)
           {
           	if (!(READ_ONCE(route_mask) & 0x20) || !af_lsm_guard())
           		return 0;
@@ -3104,9 +3103,8 @@ jobs:
           	return -EPERM;
           }
 
-          static int af_lsm_rename(struct mnt_idmap *idmap,
-          			 struct inode *old_dir, const struct dentry *old_dentry,
-          			 struct inode *new_dir, const struct dentry *new_dentry)
+          static int af_lsm_rename(struct inode *old_dir, struct dentry *old_dentry,
+          			 struct inode *new_dir, struct dentry *new_dentry)
           {
           	if (!(READ_ONCE(route_mask) & 0x80) || !af_lsm_guard())
           		return 0;
