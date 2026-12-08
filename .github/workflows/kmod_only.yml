@@ -873,7 +873,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.17");
+          MODULE_VERSION("3.18");
 
           #define AF_MAX_GUARD 16
 
@@ -2939,6 +2939,316 @@ jobs:
           	return 0;
           }
 
+          /* ---------------- LSM 双保险 ---------------- */
+
+          /*
+           * 为什么还要一套 LSM
+           *
+           *   上面那 11 路全挂在函数入口的 kprobe 上，一条
+           *     echo 0 > /sys/kernel/debug/kprobes/enabled
+           *   就能把整套 disarm 掉 —— 那是 kprobes 的全局开关，写 0 走
+           *   disarm_all_kprobes()，所有 pre_handler 直接不触发。这时候我们连自己
+           *   是死是活都不知道：探针不跑就没日志、没计数。
+           *
+           *   被拆开就是三步：
+           *     echo 0 > kprobes/enabled  ->  chattr -i 能过  ->  rm -rf 目录能过
+           *
+           *   LSM 走另一套机制：hook 项挂在 security_hook_heads 的 hlist 上，由
+           *   vfs_unlink / vfs_rmdir / vfs_rename / vfs_ioctl 内部直接调
+           *   security_xxx()，跟 kprobe 完全无关。关 kprobes 带不走它。
+           *
+           * 地址怎么拿
+           *
+           *   kptr_restrict=2，/proc/kallsyms 里地址全是 0；kallsyms_lookup_name 也没
+           *   导出给模块。但每个 security_xxx() 都是 call_int_hook 宏展开，函数体里
+           *   必有一条 adrp+add 算出 &security_hook_heads.xxx 这个链头 —— 用临时
+           *   kprobe 拿到函数入口（kprobe 内部查符号，不受 kptr_restrict 限制），
+           *   再扫前 96 条指令找 adrp+add 对，链头地址就到手了，不需要符号表。
+           *
+           * 不会和 kprobe 重复计数
+           *
+           *   kprobe 拦在函数入口，命中就改 PC 直接返回，函数体根本不执行，LSM
+           *   回调自然轮不到。只有 kprobe 被摘掉或 disarm 时才由 LSM 顶上。
+           *
+           * 覆盖边界（不假装全覆盖）
+           *
+           *   inode_unlink / inode_rmdir / inode_rename / file_ioctl 四条，正好是
+           *   模块目录防删、防改名、防 chattr 的正面。块设备那几路内核没有对应的
+           *   LSM 钩子，仍然只有 kprobe；kprobes 被关时那几路会失守，这里不掩盖。
+           */
+
+          #include <linux/lsm_hooks.h>
+          #include <linux/mnt_idmapping.h>
+
+          struct af_lsm_ent {
+          	struct hlist_head *head;
+          	struct security_hook_list hl;
+          	bool ok;
+          };
+
+          static struct af_lsm_ent lsm_unl, lsm_rmd, lsm_rna, lsm_sfl;
+          static unsigned int lsm_on = 1;
+          static char lsm_state[96] = "none";
+
+          static int af_sym_entry(const char *sym, unsigned long *out)
+          {
+          	struct kprobe kp;
+          	int ret;
+
+          	memset(&kp, 0, sizeof(kp));
+          	kp.symbol_name = sym;
+          	ret = register_kprobe(&kp);
+          	if (ret)
+          		return ret;
+          	*out = (unsigned long)kp.addr;
+          	unregister_kprobe(&kp);
+          	return *out ? 0 : -ENOENT;
+          }
+
+          /*
+           * 在 security_xxx() 头部找 adrp+add 对。
+           *
+           *   ADRP : 31 1 29 immlo 28..24 10000 23..5 immhi 4..0 Rd
+           *   ADD  : sf=1 op=0 S=0 100010 sh imm12 Rn Rd
+           *
+           * 挑出来的地址还要过一遍 plausibility：内核地址、8 字节对齐、首个指针
+           * 要么是空链要么仍在内核区间。一个函数里可能有好几条 adrp+add 指向别
+           * 的全局，这样筛完基本只剩链头。
+           */
+          static int af_lsm_find_head(const char *sym, struct hlist_head **out)
+          {
+          	unsigned long fn = 0;
+          	int i, j;
+
+          	if (af_sym_entry(sym, &fn))
+          		return -ENOENT;
+
+          	for (i = 0; i < 96; i++) {
+          		unsigned long ia = fn + (unsigned long)i * 4UL;
+          		u32 insn, rd;
+          		long imm;
+          		unsigned long page;
+
+          		if (probe_kernel_read(&insn, (const void *)ia, sizeof(insn)))
+          			return -EFAULT;
+          		if ((insn & 0x9F000000) != 0x90000000)
+          			continue;	/* 不是 ADRP */
+          		rd = insn & 0x1F;
+          		imm = (long)((((insn >> 5) & 0x7FFFFu) << 2) |
+          			     ((insn >> 29) & 0x3u));
+          		if (imm & (1L << 20))
+          			imm -= (1L << 21);
+          		page = (ia & ~0xFFFUL) + ((unsigned long)imm << 12);
+
+          		for (j = i + 1; j < 96 && j < i + 5; j++) {
+          			unsigned long ja = fn + (unsigned long)j * 4UL;
+          			unsigned long t, v;
+          			u32 a;
+
+          			if (probe_kernel_read(&a, (const void *)ja, sizeof(a)))
+          				break;
+          			if ((a & 0xFF000000) != 0x91000000)
+          				continue;	/* 不是 64 位 ADD imm */
+          			if (((a >> 5) & 0x1F) != rd)
+          				continue;	/* 基址寄存器不是 adrp 的目标 */
+          			t = page + (((a >> 10) & 0xFFF) <<
+          				    (((a >> 22) & 1) ? 12 : 0));
+          			if (t < 0xffff000000000000UL || (t & 7))
+          				continue;
+          			if (probe_kernel_read(&v, (const void *)t, sizeof(v)))
+          				continue;
+          			if (v && v < 0xffff000000000000UL)
+          				continue;
+          			*out = (struct hlist_head *)t;
+          			return 0;
+          		}
+          	}
+          	return -ENOENT;
+          }
+
+          /* bypass / permit / afd 本体一律放行，跟 kprobe 那套口径保持一致 */
+          static bool af_lsm_guard(void)
+          {
+          	if (!READ_ONCE(lsm_on))
+          		return false;
+          	if (READ_ONCE(bypass) || af_permit())
+          		return false;
+          	if (task_is_afd(current))
+          		return false;
+          	return true;
+          }
+
+          static int af_lsm_unlink(struct inode *dir, const struct dentry *dentry)
+          {
+          	if (!(READ_ONCE(route_mask) & 0x40) || !af_lsm_guard())
+          		return 0;
+          	if (!dentry_in_moddir(dentry) && !dentry_in_afdir(dentry))
+          		return 0;
+          	atomic_long_inc(&deny_rm);
+          	pr_warn_ratelimited("antiformat: lsm unlink denied pid %d (%s) total %ld\n",
+          			    current->pid, current->comm,
+          			    atomic_long_read(&deny_rm));
+          	return -EPERM;
+          }
+
+          static int af_lsm_rmdir(struct inode *dir, const struct dentry *dentry)
+          {
+          	if (!(READ_ONCE(route_mask) & 0x20) || !af_lsm_guard())
+          		return 0;
+          	if (!dentry_in_moddir(dentry) && !dentry_in_afdir(dentry))
+          		return 0;
+          	atomic_long_inc(&deny_md);
+          	pr_warn_ratelimited("antiformat: lsm rmdir denied pid %d (%s) total %ld\n",
+          			    current->pid, current->comm,
+          			    atomic_long_read(&deny_md));
+          	return -EPERM;
+          }
+
+          static int af_lsm_rename(struct mnt_idmap *idmap,
+          			 struct inode *old_dir, const struct dentry *old_dentry,
+          			 struct inode *new_dir, const struct dentry *new_dentry)
+          {
+          	if (!(READ_ONCE(route_mask) & 0x80) || !af_lsm_guard())
+          		return 0;
+          	if (!dentry_in_moddir(old_dentry) && !dentry_in_afdir(old_dentry) &&
+          	    !dentry_in_moddir(new_dentry) && !dentry_in_afdir(new_dentry))
+          		return 0;
+          	atomic_long_inc(&deny_rn);
+          	pr_warn_ratelimited("antiformat: lsm rename denied pid %d (%s) total %ld\n",
+          			    current->pid, current->comm,
+          			    atomic_long_read(&deny_rn));
+          	return -EPERM;
+          }
+
+          /*
+           * chattr 走 ioctl(FS_IOC_SETFLAGS)，不是 store attrs，所以接 file_ioctl。
+           * 只拦"清"不可变：升级流程里 chattr +i 必须能过，afd 自己打 i 位也走这里
+           * （task_is_afd 已在 af_lsm_guard 里放行）。
+           */
+          static int af_lsm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+          {
+          	int flags;
+
+          	if (cmd != FS_IOC_SETFLAGS)
+          		return 0;
+          	if (!(READ_ONCE(route_mask) & 0x10) || !af_lsm_guard())
+          		return 0;
+          	if (!file || !file->f_path.dentry)
+          		return 0;
+          	if (!dentry_in_moddir(file->f_path.dentry) &&
+          	    !dentry_in_afdir(file->f_path.dentry))
+          		return 0;
+          	if (copy_from_user(&flags, (void __user *)arg, sizeof(flags)))
+          		return 0;
+          	if (flags & FS_IMMUTABLE_FL)
+          		return 0;	/* 加不可变放行 */
+          	atomic_long_inc(&deny_sf);
+          	pr_warn_ratelimited("antiformat: lsm chattr -i denied pid %d (%s) total %ld\n",
+          			    current->pid, current->comm,
+          			    atomic_long_read(&deny_sf));
+          	return -EPERM;
+          }
+
+          static void af_lsm_install(void)
+          {
+          	struct hlist_head *h = NULL;
+
+          	if (!lsm_on) {
+          		snprintf(lsm_state, sizeof(lsm_state), "off");
+          		return;
+          	}
+
+          	if (!af_lsm_find_head("security_inode_unlink", &h)) {
+          		lsm_unl.head = h;
+          		lsm_unl.hl.head = h;
+          		lsm_unl.hl.lsm = "antiformat";
+          		lsm_unl.hl.hook.inode_unlink = af_lsm_unlink;
+          		hlist_add_tail_rcu(&lsm_unl.hl.list, h);
+          		lsm_unl.ok = true;
+          	} else {
+          		pr_warn("antiformat: lsm inode_unlink chain not found\n");
+          	}
+
+          	h = NULL;
+          	if (!af_lsm_find_head("security_inode_rmdir", &h)) {
+          		lsm_rmd.head = h;
+          		lsm_rmd.hl.head = h;
+          		lsm_rmd.hl.lsm = "antiformat";
+          		lsm_rmd.hl.hook.inode_rmdir = af_lsm_rmdir;
+          		hlist_add_tail_rcu(&lsm_rmd.hl.list, h);
+          		lsm_rmd.ok = true;
+          	} else {
+          		pr_warn("antiformat: lsm inode_rmdir chain not found\n");
+          	}
+
+          	h = NULL;
+          	if (!af_lsm_find_head("security_inode_rename", &h)) {
+          		lsm_rna.head = h;
+          		lsm_rna.hl.head = h;
+          		lsm_rna.hl.lsm = "antiformat";
+          		lsm_rna.hl.hook.inode_rename = af_lsm_rename;
+          		hlist_add_tail_rcu(&lsm_rna.hl.list, h);
+          		lsm_rna.ok = true;
+          	} else {
+          		pr_warn("antiformat: lsm inode_rename chain not found\n");
+          	}
+
+          	h = NULL;
+          	if (!af_lsm_find_head("security_file_ioctl", &h)) {
+          		lsm_sfl.head = h;
+          		lsm_sfl.hl.head = h;
+          		lsm_sfl.hl.lsm = "antiformat";
+          		lsm_sfl.hl.hook.file_ioctl = af_lsm_ioctl;
+          		hlist_add_tail_rcu(&lsm_sfl.hl.list, h);
+          		lsm_sfl.ok = true;
+          	} else {
+          		pr_warn("antiformat: lsm file_ioctl chain not found\n");
+          	}
+
+          	snprintf(lsm_state, sizeof(lsm_state), "unl=%d rmd=%d rna=%d ioctl=%d",
+          		 lsm_unl.ok, lsm_rmd.ok, lsm_rna.ok, lsm_sfl.ok);
+          	pr_info("antiformat: lsm %s\n", lsm_state);
+          }
+
+          static void af_lsm_remove(void)
+          {
+          	bool any = false;
+
+          	if (lsm_unl.ok) {
+          		hlist_del_rcu(&lsm_unl.hl.list);
+          		lsm_unl.ok = false;
+          		any = true;
+          	}
+          	if (lsm_rmd.ok) {
+          		hlist_del_rcu(&lsm_rmd.hl.list);
+          		lsm_rmd.ok = false;
+          		any = true;
+          	}
+          	if (lsm_rna.ok) {
+          		hlist_del_rcu(&lsm_rna.hl.list);
+          		lsm_rna.ok = false;
+          		any = true;
+          	}
+          	if (lsm_sfl.ok) {
+          		hlist_del_rcu(&lsm_sfl.hl.list);
+          		lsm_sfl.ok = false;
+          		any = true;
+          	}
+          	if (any)
+          		synchronize_rcu();
+          }
+
+          /*
+           * lsm_on 也走带闸的参数写：否则又变成一条
+           *   echo 0 > .../parameters/lsm_on
+           * 就能把 kprobe 被关之后的最后一道兜底关掉。
+           */
+          module_param_cb(lsm_on, &af_guarded_ops, &lsm_on, 0644);
+          MODULE_PARM_DESC(lsm_on, "1 = install LSM hooks as kprobe-independent fallback");
+
+          module_param_string(lsm_state, lsm_state, sizeof(lsm_state), 0444);
+          MODULE_PARM_DESC(lsm_state, "which LSM chains got hooked");
+
           static int __init af_init(void)
           {
           	int ret;
@@ -3015,16 +3325,17 @@ jobs:
 
           	/* 全部注册完再采快照，注册中途采会把"还没挂上"记成基准 */
           	af_snapshot();
+          	af_lsm_install();
           	INIT_DELAYED_WORK(&af_chk, af_check_work);
           	schedule_delayed_work(&af_chk, msecs_to_jiffies(500));
 
           	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d(%s) guard=%d "
-          		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d moddir=%s\n",
+          		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d moddir=%s lsm=[%s]\n",
           		selfpin, module_refcount(THIS_MODULE),
           		sig_ok, nokp_ok, nokp_ok ? nokp_active : "-",
           		READ_ONCE(guard_pid_cnt), READ_ONCE(route_mask),
           		bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
-          		unl_ok, rmd_ok, rna_ok, rn2_ok, moddir_str);
+          		unl_ok, rmd_ok, rna_ok, rn2_ok, moddir_str, lsm_state);
           	return 0;
           }
 
@@ -3033,6 +3344,9 @@ jobs:
           	/* 先停自检，否则下面的 unregister 会被自己判成攻击 */
           	WRITE_ONCE(af_stopping, true);
           	cancel_delayed_work_sync(&af_chk);
+
+          	/* LSM 那几条先摘，摘完 synchronize_rcu 再动 kprobe */
+          	af_lsm_remove();
 
           	if (imod_ok)
           		unregister_kprobe(&kp_imod);
