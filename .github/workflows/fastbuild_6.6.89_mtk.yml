@@ -719,6 +719,27 @@ jobs:
            *
            * route_mask 可以按位关掉任意一路（0xff = 全开），排查误伤时用。
            *
+           *   v3.13 修 syscall 包装函数的参数取值（v3.12 上机实测发现）：
+           *
+           *        __arm64_sys_xxx(const struct pt_regs *regs) 这种包装函数，入口处
+           *        x0 是"用户寄存器快照"的地址，真正的参数在它里面。v3.12 直接读
+           *        regs->regs[1] 当路径，拿到的是包装函数根本不存在的第二个入参，
+           *        path_hits_moddir() 永远不匹配 —— 整条 rm 直接放行。
+           *
+           *        实测证据：rm -f 模块目录里的文件 rc=0，文件真被删掉，stats 的
+           *        rm 计数一条都没涨，dmesg 也没有 deny 记录。而同一版本的
+           *        do_vfs_ioctl 那一路（普通 C 函数，x1 就是真 cmd）拦得住 chattr，
+           *        sf=1 且命令真的失败 —— 两条路的差别只在函数形态，正好印证。
+           *
+           *        修法：af_sysarg() 从 x0 指向的快照里按序号取参数，先验高位是
+           *        0xffff，再用 copy_from_kernel_nofault 读，x0 异常就放弃拦截。
+           *        受影响的六路：unlinkat / rmdir / renameat / renameat2 /
+           *        finit_module。（init_module 不取参数，不受影响。）
+           *
+           *        顺带说明：finit_module 原来把 regs->regs[0] 当 fd，转 int 后是
+           *        垃圾大数，af_file_from_fd() 必然返 NULL，于是变成无条件拦 ——
+           *        方向上是过拦不是漏拦，但会连厂商模块一起挡掉。修完是正常白名单。
+           *
            *   v3.9 钩子存活自检：
            *
            *        拆我们钩子只有四种手法，但不需要为每种各写一套检测：
@@ -779,7 +800,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.12");
+          MODULE_VERSION("3.13");
 
           #define AF_MAX_GUARD 16
 
@@ -1270,6 +1291,35 @@ jobs:
           	regs->regs[0] = (unsigned long)ret;
           	regs->pc = lr;
           	return true;
+          }
+
+          /*
+           * __arm64_sys_xxx(const struct pt_regs *regs) 形式的 syscall 包装函数，
+           * 入口处 x0 是"用户寄存器快照"的地址，真正的 syscall 参数在那个结构里，
+           * 不在当前 x1/x2/x3 上。
+           *
+           * v3.12 踩了这个坑：pre_unlink 读 regs->regs[1] 拿到的是包装函数不存在的
+           * 第二个入参（残留值），path_hits_moddir() 永远不匹配，于是整条 rm 直接放行。
+           * 实测 rm -f 模块目录里的文件 rc=0 删掉了，stats 的 rm 计数一动不动。
+           * 同一处错误同样影响 rmdir / renameat / renameat2 / finit_module。
+           *
+           * 只认 0xffff 开头的内核地址（包装函数拿到的快照指针不可能来自用户态），
+           * 再用 copy_from_kernel_nofault 读，x0 异常时也只是放弃拦截，不会读崩内核。
+           */
+          static unsigned long af_sysarg(struct pt_regs *regs, int n)
+          {
+          	unsigned long p, v = 0;
+
+          	if (n < 0 || n > 5)
+          		return 0;
+          	p = regs->regs[0];
+          	if (p < 0xffff000000000000UL)
+          		return 0;
+          	if (copy_from_kernel_nofault(&v,
+          				     (void *)(p + offsetof(struct pt_regs, regs[n])),
+          				     sizeof(v)))
+          		return 0;
+          	return v;
           }
 
           /*
@@ -1994,7 +2044,7 @@ jobs:
 
           static int pre_unlink(struct kprobe *p, struct pt_regs *regs)
           {
-          	const char __user *path = (const char __user *)regs->regs[1];
+          	const char __user *path = (const char __user *)af_sysarg(regs, 1);
 
           	if (!(READ_ONCE(route_mask) & 0x40))
           		return 0;
@@ -2019,8 +2069,8 @@ jobs:
 
           static int pre_rename(struct kprobe *p, struct pt_regs *regs)
           {
-          	const char __user *oldp = (const char __user *)regs->regs[1];
-          	const char __user *newp = (const char __user *)regs->regs[3];
+          	const char __user *oldp = (const char __user *)af_sysarg(regs, 1);
+          	const char __user *newp = (const char __user *)af_sysarg(regs, 3);
 
           	if (!(READ_ONCE(route_mask) & 0x80))
           		return 0;
@@ -2198,7 +2248,7 @@ jobs:
 
           static int pre_finit_module(struct kprobe *p, struct pt_regs *regs)
           {
-          	int fd = (int)regs->regs[0];
+          	int fd = (int)af_sysarg(regs, 1);
           	struct file *f;
 
           	if (!(READ_ONCE(route_mask) & 0x100))
