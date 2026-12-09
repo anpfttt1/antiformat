@@ -876,7 +876,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.21-dry2");
+          MODULE_VERSION("3.21-dry4");
 
           #define AF_MAX_GUARD 16
 
@@ -1569,21 +1569,31 @@ jobs:
           /* ---------------- dry-run 判定层（只判不拦） ----------------
            *
            * 白名单三个 dev_t 来自实机 ls -l：
-           *   userdata   sdc95 = 259:79
-           *   metadata   sdc20 = 259:4
-           *   hybridswap sdc93 = 259:77
+           *   userdata     sdc95 = 259:79
+           *   metadata     sdc20 = 259:4
+           *   hybridswap   sdc93 = 259:77
+           *
+           * 为什么不放 oplusreserve1(8:36)：
+           *   实测开机 34-40 秒有四个 OPPO 诊断进程对它做 O_RDWR，合计 7 次
+           *   （oplus_last_boot / vendor.oplus.ha / oplus_abnormal_ / PmicHistoryClea）。
+           *   它不挂载、不参与引导，存的是 sdc5(/mnt/vendor/oplusreserve, ext4) 那份
+           *   日志的裸块镜像。拒写只丢一份副本，恢复出厂能重新生成 —— 不满足
+           *   「只有恢复出厂救不回的分区才放行」这条标准，所以保持默认拒绝。
+           *   代价是转真拦后每次开机固定 7 次 EACCES，这 7 条是已知基线，
+           *   数量或来源变了才说明有新东西。
            *
            * 整盘 sdc = 8:32。注意 sd 驱动每个盘只占 16 个 minor（sda 0-15、sdb 16-31、
            * sdc 32-47），超出 16 个分区之后才走动态 major 259。所以同一块 sdc 上：
-           *   sdc10 -> 8:42（在 32-47 窗口内）
+           *   sdc4  -> 8:36（在 32-47 窗口内）
+           *   sdc10 -> 8:42（同上）
            *   sdc20 -> 259:4（超出窗口，动态分配）
-           * 两者的 major 不一样，这条是理解下面所有判据的前提。
+           * 三者的 major 不一样，这条是理解下面所有判据的前提。
            */
           static dev_t af_whole_dev = MKDEV(8, 32);
           static const dev_t af_allow_dev[] = {
-          	MKDEV(259, 79),	/* userdata   sdc95 */
-          	MKDEV(259, 4),	/* metadata   sdc20 */
-          	MKDEV(259, 77),	/* hybridswap sdc93 */
+          	MKDEV(259, 79),	/* userdata    sdc95 */
+          	MKDEV(259, 4),	/* metadata    sdc20 */
+          	MKDEV(259, 77),	/* hybridswap  sdc93 */
           };
 
           enum { AFV_ALLOW, AFV_PART, AFV_WHOLE, AFV_OTHER };
