@@ -880,7 +880,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.30-enforce7");
+          MODULE_VERSION("3.31-enforce8");
 
           #define AF_MAX_GUARD 16
 
@@ -3602,7 +3602,7 @@ jobs:
           	long d0, p0;
           	int rc = 0;
 
-          	if (layer != 2)
+          	if (layer < 1 || layer > 5)
           		layer = 1;
 
           	/*
@@ -3626,6 +3626,18 @@ jobs:
           	}
 
           	/*
+          	 * v3.30 分步模式：不依赖日志，用“是否硬复位”当判据。
+          	 * 3 = 只验 bioset 生命周期；4 = 再验 bio 分配/释放；
+          	 * 5 = 再验 page + bvec 填充；1/2 = 完整提交。
+          	 */
+          	if (layer == 3) {
+          		bioset_exit(&af_sb_bs);
+          		bs_ready = false;
+          		pr_info("antiformat: st[L3] bioset 生命周期通过\n");
+          		return 0;
+          	}
+
+          	/*
           	 * 假 bdev：只填 bd_dev 与 bd_partno，让 af_sbio_check 判成整盘 8:32。
           	 *
           	 * 这是在复现威胁模型本身：恶意 ko 手里没有合法的 block_device，它构造
@@ -3645,6 +3657,12 @@ jobs:
           		return -ENOMEM;
           	}
 
+          	if (layer == 4) {
+          		bio_put(bio);
+          		pr_info("antiformat: st[L4] bio 分配/释放通过\n");
+          		return 0;
+          	}
+
           	page = alloc_page(GFP_KERNEL);
           	pr_info("antiformat: st[s4] page=%px\n", page);
           	if (!page) {
@@ -3655,6 +3673,13 @@ jobs:
 
           	if (bio_add_page(bio, page, 512, 0) != 512)
           		pr_warn("antiformat: selftest bio_add_page 未能整块加入\n");
+
+          	if (layer == 5) {
+          		pr_info("antiformat: st[L5] page+bvec 填充通过\n");
+          		__free_page(page);
+          		bio_put(bio);
+          		return 0;
+          	}
 
           	init_completion(&ctx.done);
           	ctx.status = 0x7f;
@@ -3721,7 +3746,9 @@ jobs:
            */
           static void af_selftest_schedule(int layer)
           {
-          	af_st_layer = (layer == 2) ? 2 : 1;
+          	if (layer < 1 || layer > 5)
+          		layer = 1;
+          	af_st_layer = layer;
           	schedule_work(&af_st_work);
           }
 
