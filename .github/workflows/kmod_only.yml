@@ -876,7 +876,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.20-probe2");
+          MODULE_VERSION("3.21-dry");
 
           #define AF_MAX_GUARD 16
 
@@ -975,6 +975,12 @@ jobs:
           static atomic_long_t deny_rn    = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_md    = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_kd    = ATOMIC_LONG_INIT(0);
+
+          /* dry-run 判定计数。声明提前，stats_get() 在文件前部就要读，C 不允许先用后声明 */
+          static atomic_long_t dry_deny  = ATOMIC_LONG_INIT(0);
+          static atomic_long_t dry_allow = ATOMIC_LONG_INIT(0);
+          static atomic_long_t probe_inp  = ATOMIC_LONG_INIT(0);
+          static atomic_long_t probe_sbio = ATOMIC_LONG_INIT(0);
 
           /* 各路 kprobe 的挂载状态，status 参数要读，先声明 */
           static bool bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok;
@@ -1267,7 +1273,8 @@ jobs:
           static int stats_get(char *buf, const struct kernel_param *kp)
           {
           	return scnprintf(buf, PAGE_SIZE,
-          			 "ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld rm=%ld rn=%ld md=%ld kd=%ld\n",
+          			 "ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld rm=%ld rn=%ld md=%ld kd=%ld "
+          			 "drydeny=%ld dryallow=%ld inp=%ld sbio=%ld\n",
           			 atomic_long_read(&deny_ro),
           			 atomic_long_read(&deny_wr),
           			 atomic_long_read(&deny_wipe),
@@ -1277,7 +1284,11 @@ jobs:
           			 atomic_long_read(&deny_rm),
           			 atomic_long_read(&deny_rn),
           			 atomic_long_read(&deny_md),
-          			 atomic_long_read(&deny_kd));
+          			 atomic_long_read(&deny_kd),
+          			 atomic_long_read(&dry_deny),
+          			 atomic_long_read(&dry_allow),
+          			 atomic_long_read(&probe_inp),
+          			 atomic_long_read(&probe_sbio));
           }
 
           static const struct kernel_param_ops stats_ops = {
@@ -1548,12 +1559,45 @@ jobs:
            * 探针不加入 af_hook_tab，注册失败也只是少一条数据，不会触发 tamper 自检。
            */
 
-          static atomic_long_t probe_inp      = ATOMIC_LONG_INIT(0);
-          static atomic_long_t probe_sbio     = ATOMIC_LONG_INIT(0);
-          static atomic_long_t probe_whole    = ATOMIC_LONG_INIT(0);
-
           static bool inp_ok;
           static bool sbio_ok;
+
+          /* ---------------- dry-run 判定层（只判不拦） ----------------
+           *
+           * 白名单三个 dev_t 来自实机 ls -l：
+           *   userdata   sdc95 = 259:79
+           *   metadata   sdc20 = 259:4
+           *   hybridswap sdc93 = 259:77
+           *
+           * 整盘 sdc = 8:32。注意 sd 驱动每个盘只占 16 个 minor（sda 0-15、sdb 16-31、
+           * sdc 32-47），超出 16 个分区之后才走动态 major 259。所以同一块 sdc 上：
+           *   sdc10 -> 8:42（在 32-47 窗口内）
+           *   sdc20 -> 259:4（超出窗口，动态分配）
+           * 两者的 major 不一样，这条是理解下面所有判据的前提。
+           */
+          static dev_t af_whole_dev = MKDEV(8, 32);
+          static const dev_t af_allow_dev[] = {
+          	MKDEV(259, 79),	/* userdata   sdc95 */
+          	MKDEV(259, 4),	/* metadata   sdc20 */
+          	MKDEV(259, 77),	/* hybridswap sdc93 */
+          };
+
+          enum { AFV_ALLOW, AFV_PART, AFV_WHOLE, AFV_OTHER };
+          static const char *const afv_name[] = { "allow", "part", "whole", "other" };
+
+          static int af_classify(dev_t dev)
+          {
+          	int i;
+
+          	if (dev == af_whole_dev)
+          		return AFV_WHOLE;
+          	for (i = 0; i < (int)ARRAY_SIZE(af_allow_dev); i++)
+          		if (dev == af_allow_dev[i])
+          			return AFV_ALLOW;
+          	if (MAJOR(dev) == 8 || MAJOR(dev) == 259)
+          		return AFV_PART;
+          	return AFV_OTHER;
+          }
 
           static const char *af_bdev_name(struct block_device *bdev)
           {
@@ -1572,6 +1616,7 @@ jobs:
           	struct inode *inode = (struct inode *)regs->regs[1];
           	dev_t rdev;
           	int mask = (int)regs->regs[2];
+          	int cls;
 
           	if (!inode || !S_ISBLK(inode->i_mode))
           		return 0;
@@ -1579,19 +1624,34 @@ jobs:
           		return 0;
 
           	rdev = inode->i_rdev;
+          	cls = af_classify(rdev);
           	atomic_long_inc(&probe_inp);
-          	pr_info_ratelimited("afprobe: inperm MAY_WRITE %u:%u pid=%d comm=%s n=%ld\n",
-          			    MAJOR(rdev), MINOR(rdev),
+
+          	if (cls == AFV_ALLOW || cls == AFV_OTHER) {
+          		atomic_long_inc(&dry_allow);
+          		return 0;
+          	}
+
+          	atomic_long_inc(&dry_deny);
+          	pr_info_ratelimited("afdry: inperm %u:%u cls=%s pid=%d comm=%s would=DENY n=%ld\n",
+          			    MAJOR(rdev), MINOR(rdev), afv_name[cls],
           			    current->pid, current->comm,
-          			    atomic_long_read(&probe_inp));
+          			    atomic_long_read(&dry_deny));
           	return 0;
           }
 
           /*
            * submit_bio(struct bio *bio)
            *   x0 = bio
-           * 只记录「写」且「整盘（bd_partno == 0）」的提交。
-           * 正常系统运行期这条应该一次都不出现；出现就是有人在打洞，或者我们对整盘的判断有误。
+           *
+           * 这一路只认「整盘」。理由：分区一旦被挂载成文件系统，jbd2/kworker 会天天
+           * 往分区里写，实测 sdc10(8:42) 在校验窗口内就有 57 条写。分区写拦不得，
+           * 拦了就是自己的 ext4 先崩。所以这里判分区一律放行，只报整盘。
+           *
+           * 整盘判据必须是 partno==0 且 major==8 两个条件同时成立：
+           *   只看 partno -> dm-76(254:76, partno 也是 0) 被当成整盘
+           *   只看 major  -> sdc10(8:42, partno=10) 被当成整盘
+           * 两个坑都是实测踩出来的。
            */
           static int pre_sbio(struct kprobe *p, struct pt_regs *regs)
           {
@@ -1606,21 +1666,22 @@ jobs:
           	if (!op_is_write(op))
           		return 0;
 
-          	atomic_long_inc(&probe_sbio);
           	bdev = bio->bi_bdev;
           	if (!bdev)
           		return 0;
-          	/* only real whole disks (sda/sdb/sdc), dm is 254 and partitions are 259 */
-          	if (MAJOR(bdev->bd_dev) != 8)
-          		return 0;
 
-          	atomic_long_inc(&probe_whole);
-          	pr_info_ratelimited("afprobe: sbio_whole %u:%u dev=%s op=%u sect=%llu pid=%d comm=%s n=%ld\n",
+          	if (bdev->bd_partno != 0 || MAJOR(bdev->bd_dev) != 8)
+          		return 0;	/* 分区或 dm，正常业务 */
+
+          	atomic_long_inc(&probe_sbio);
+
+          	atomic_long_inc(&dry_deny);
+          	pr_info_ratelimited("afdry: sbio WHOLE %u:%u part=%u dev=%s op=%u sect=%llu pid=%d comm=%s would=DENY n=%ld\n",
           			    MAJOR(bdev->bd_dev), MINOR(bdev->bd_dev),
-          			    af_bdev_name(bdev), op,
+          			    bdev->bd_partno, af_bdev_name(bdev), op,
           			    (unsigned long long)bio->bi_iter.bi_sector,
           			    current->pid, current->comm,
-          			    atomic_long_read(&probe_whole));
+          			    atomic_long_read(&dry_deny));
           	return 0;
           }
 
