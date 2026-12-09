@@ -861,6 +861,8 @@ jobs:
           #include <linux/blkdev.h>
           #include <linux/blk_types.h>
           #include <linux/bio.h>
+          #include <linux/completion.h>
+          #include <linux/mm.h>
 
           /*
            * GKI 把 VFS 内部符号收进私有命名空间，不声明 import 的话 modpost 直接报
@@ -877,7 +879,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.26-enforce3b");
+          MODULE_VERSION("3.27-enforce4");
 
           #define AF_MAX_GUARD 16
 
@@ -1901,12 +1903,14 @@ jobs:
           		return 0;
 
           	/*
-          	 * 取 dev_t 有两条路，实测必须优先走 bd_dev：
-          	 *   f->f_inode 是 devtmpfs 的节点 inode，它的 i_rdev 在部分分区上取不到
-          	 *   （oplusreserve1 8:36 实测 i_rdev 拿到 0，cls 被判成 other 直接放过，
-          	 *   所以第一版第 3 道对它是完全失效的）；
-          	 *   f->f_mapping->host 是 block_device 内嵌的那个 inode，走 I_BDEV
-          	 *   拿 bd_dev 是权威值。
+          	 * 取 dev_t 走 bd_dev：
+          	 *   f->f_inode 是 devtmpfs 的节点 inode，它的 i_rdev 就是设备号，
+          	 *   boot_a 实测两者完全一致（都 259:26）。优先用 f_mapping->host 上的
+          	 *   I_BDEV()->bd_dev，只是取 block_device 自己的权威值，不依赖
+          	 *   devtmpfs 节点 inode 的实现细节。
+          	 *   早期以为 oplusreserve1(8:36) 的 i_rdev 取不到、第 3 道对它失效，
+          	 *   那是误判：真实原因是内核内置的 baseband_guard 在 file_permission
+          	 *   层就把 8:36 的写拒了，blkdev_write_iter 根本没被调用。
           	 * bd_dev 取不到时再回退 i_rdev，两个都为 0 就当 other 放行。
           	 */
           	d = 0;
@@ -3462,6 +3466,122 @@ jobs:
           		atomic_long_read(&deny_wipe), atomic_long_read(&deny_bpf),
           		atomic_long_read(&deny_sf), atomic_long_read(&deny_fa));
           }
+
+          /*
+           * ===== v3.27 第④道自测入口 =====
+           *
+           * 为什么必须写进内核里测：
+           *   用户态无论怎么绕，写块设备节点都要先过 BBG 的 file_permission
+           *   (baseband_guard)，而 BBG 的白名单只有 boot/init_boot/dtbo/vendor_boot/
+           *   userdata/cache/metadata/misc/vbmeta*/recovery 这 12 个分区，裸整盘
+           *   sda/sdb/sdc 和 dm 设备一律 EPERM。实测写 dm-78(pl_b，底层 sdb 整盘)
+           *   直接被 BBG 拦："deny write to protected partition dev=254:78"。
+           *   BBG 完全没有 submit_bio / blkdev_write_iter 层的 hook，它根本看不见
+           *   内核内部造出来的 bio。所以第④道的威胁模型只有一个：恶意 ko 直接
+           *   对裸整盘 bio_alloc + submit_bio。这里就照这个模型精确复现一次。
+           *
+           * 为什么不会写坏盘（两道互不依赖的保险）：
+           *   1) 第④道有效 -> pre_sbio 在入口就把 bio endio(IOERR)，bio 不下发；
+           *   2) 第④道放行 -> sdc 整盘 ro=1，submit_bio_checks 的 bio_check_ro 拒；
+           *   3) 即便两道都失效，落点也只在 oplusreserve1(扇区 10304) 的头 512 字节，
+           *      属 OTA 备份区，不是 boot/super/userdata。
+           *   判定只看计数差：deny_sbio 涨 = 我们拦的；只有 probe_sbio 涨 = 放行到 ro 检查。
+           */
+          struct af_st_ctx {
+          	struct completion done;
+          	blk_status_t status;
+          };
+
+          static void af_st_endio(struct bio *bio)
+          {
+          	struct af_st_ctx *c = bio->bi_private;
+
+          	c->status = bio->bi_status;
+          	complete(&c->done);
+          }
+
+          static int af_selftest_bio_run(void)
+          {
+          	struct block_device *bdev;
+          	struct bio *bio;
+          	struct page *page;
+          	struct af_st_ctx ctx;
+          	long sb0, sd0;
+          	int rc = 0;
+
+          	bdev = blkdev_get_no_open(MKDEV(8, 32));
+          	if (!bdev) {
+          		pr_err("antiformat: selftest 拿不到 sdc(8:32) 的 bdev\n");
+          		return -ENODEV;
+          	}
+
+          	bio = bio_alloc(bdev, 1, REQ_OP_WRITE, GFP_KERNEL);
+          	if (!bio) {
+          		rc = -ENOMEM;
+          		goto out_put;
+          	}
+
+          	page = alloc_page(GFP_KERNEL);
+          	if (!page) {
+          		bio_put(bio);
+          		rc = -ENOMEM;
+          		goto out_put;
+          	}
+          	memset(page_address(page), 0x5A, PAGE_SIZE);
+
+          	init_completion(&ctx.done);
+          	ctx.status = 0x7f;
+          	sb0 = atomic_long_read(&probe_sbio);
+          	sd0 = atomic_long_read(&deny_sbio);
+
+          	bio_add_page(bio, page, 512, 0);
+          	bio->bi_iter.bi_sector = 10304;	/* oplusreserve1 起始 */
+          	bio->bi_private = &ctx;
+          	bio->bi_end_io = af_st_endio;
+
+          	pr_info("antiformat: selftest -> sdc(8:32) sect=10304 enforce=%d\n",
+          		READ_ONCE(enforce));
+          	submit_bio(bio);
+
+          	if (!wait_for_completion_timeout(&ctx.done, 10 * HZ)) {
+          		pr_err("antiformat: selftest 10s 未收到 endio —— pre_sbio 可能漏了 bio_endio\n");
+          		rc = -ETIMEDOUT;
+          		goto out_put;
+          	}
+
+          	pr_info("antiformat: selftest status=%u probe_sbio %ld->%ld deny_sbio %ld->%ld\n",
+          		ctx.status,
+          		sb0, atomic_long_read(&probe_sbio),
+          		sd0, atomic_long_read(&deny_sbio));
+
+          	if (atomic_long_read(&deny_sbio) != sd0)
+          		pr_info("antiformat: SELFTEST = DENIED-BY-KPROBE (第④道生效)\n");
+          	else if (atomic_long_read(&probe_sbio) != sb0)
+          		pr_info("antiformat: SELFTEST = PASSED-TO-RO-CHECK status=%u\n", ctx.status);
+          	else
+          		pr_info("antiformat: SELFTEST = HOOK-NOT-HIT\n");
+
+          out_put:
+          	blkdev_put_no_open(bdev);
+          	return rc;
+          }
+
+          static int af_selftest_set(const char *val, const struct kernel_param *kp)
+          {
+          	int v = 0;
+
+          	(void)kp;
+          	if (kstrtoint(val, 10, &v) != 0)
+          		return -EINVAL;
+          	if (!v)
+          		return 0;
+          	return af_selftest_bio_run();
+          }
+
+          static const struct kernel_param_ops af_selftest_ops = {
+          	.set = af_selftest_set,
+          };
+          module_param_cb(selftest, &af_selftest_ops, NULL, 0644);
 
           module_init(af_init);
           module_exit(af_exit);
