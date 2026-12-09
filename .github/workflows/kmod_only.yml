@@ -876,7 +876,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.22-enforce1");
+          MODULE_VERSION("3.22-enforce1b");
 
           #define AF_MAX_GUARD 16
 
@@ -994,6 +994,7 @@ jobs:
           static atomic_long_t dry_allow = ATOMIC_LONG_INIT(0);
           static atomic_long_t probe_inp  = ATOMIC_LONG_INIT(0);
           static atomic_long_t probe_sbio = ATOMIC_LONG_INIT(0);
+          static atomic_long_t failsafe_hits = ATOMIC_LONG_INIT(0);
 
           /* 各路 kprobe 的挂载状态，status 参数要读，先声明 */
           static bool bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok;
@@ -1288,7 +1289,7 @@ jobs:
           {
           	return scnprintf(buf, PAGE_SIZE,
           			 "ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld rm=%ld rn=%ld md=%ld kd=%ld "
-          			 "drydeny=%ld dryallow=%ld inp=%ld sbio=%ld\n",
+          			 "drydeny=%ld dryallow=%ld inp=%ld sbio=%ld failsafe=%ld\n",
           			 atomic_long_read(&deny_ro),
           			 atomic_long_read(&deny_wr),
           			 atomic_long_read(&deny_wipe),
@@ -1302,7 +1303,8 @@ jobs:
           			 atomic_long_read(&dry_deny),
           			 atomic_long_read(&dry_allow),
           			 atomic_long_read(&probe_inp),
-          			 atomic_long_read(&probe_sbio));
+          			 atomic_long_read(&probe_sbio),
+          			 atomic_long_read(&failsafe_hits));
           }
 
           static const struct kernel_param_ops stats_ops = {
@@ -3074,6 +3076,49 @@ jobs:
           				      msecs_to_jiffies(READ_ONCE(armed) ? 100 : 500));
           }
 
+          /* ---------------- 无限重启兜底 ----------------
+           *
+           * 为什么必须要有这一段
+           *
+           *   v3.18 的教训：LSM 往 __ro_after_init 写节点，insmod 即 panic，
+           *   开机 -> 崩 -> 重启 -> 又加载 -> 又崩，只能进安全模式手动摘模块。
+           *   现在改成 kprobe 了，但 enforce=1 一旦判错（漏了某个开机必经的块设备
+           *   写），同样会是「拦住 -> 起不来 -> 重启 -> 又拦住」。
+           *
+           * 机制
+           *
+           *   把 armed 当成「系统已健康」的信号：afd 在 boot_completed 之后跑通才会
+           *   写 1。ko 加载后挂一个一次性定时器，到点还没看到 armed，就说明这次开机
+           *   没走到正常状态，立刻把 enforce 置 0 —— 判定逻辑还在，但一律放行，
+           *   等同于退回 dry-run，系统即可恢复。不卸载 kprobe：卸载要等在跑的
+           *   handler 退出，在 work 里做反而多一层风险，而 enforce=0 的开销已经
+           *   低到可以忽略。
+           *
+           *   failsafe_secs=0 表示关闭，手动 insmod 调试时用默认值即可不受影响；
+           *   只有 service.sh 那条开机路径会显式传 90。
+           */
+          static uint failsafe_secs;
+          module_param(failsafe_secs, uint, 0644);
+          MODULE_PARM_DESC(failsafe_secs, "auto-disarm enforce if not armed within N sec; 0 = off");
+
+          static struct delayed_work af_failsafe;
+
+          static void af_failsafe_fn(struct work_struct *w)
+          {
+          	if (READ_ONCE(af_stopping))
+          		return;
+
+          	if (READ_ONCE(armed)) {
+          		pr_info("antiformat: failsafe ok, armed in time\n");
+          		return;
+          	}
+
+          	pr_warn("antiformat: failsafe timeout %us, not armed -> enforce=0 (dry-run)\n",
+          		failsafe_secs);
+          	WRITE_ONCE(enforce, false);
+          	atomic_long_inc(&failsafe_hits);
+          }
+
           /*
            * armed：afd 面板后端跑通、探针全部到位之后才置 1。
            * 不给运行期乱写：只有 afd 或名单里的进程能置，判据复用 guard_write_allowed。
@@ -3272,6 +3317,13 @@ jobs:
           	INIT_DELAYED_WORK(&af_chk, af_check_work);
           	schedule_delayed_work(&af_chk, msecs_to_jiffies(500));
 
+          	/* 无限重启兜底：到点还没 armed 就退回观测态 */
+          	INIT_DELAYED_WORK(&af_failsafe, af_failsafe_fn);
+          	if (failsafe_secs)
+          		schedule_delayed_work(&af_failsafe,
+          				      msecs_to_jiffies((unsigned long)failsafe_secs * 1000));
+          	pr_info("antiformat: failsafe=%us\n", failsafe_secs);
+
           	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d(%s) guard=%d "
           		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d dbgw=%d moddir=%s\n",
           		selfpin, module_refcount(THIS_MODULE),
@@ -3288,6 +3340,7 @@ jobs:
           	/* 先停自检，否则下面的 unregister 会被自己判成攻击 */
           	WRITE_ONCE(af_stopping, true);
           	cancel_delayed_work_sync(&af_chk);
+          	cancel_delayed_work_sync(&af_failsafe);
 
           	/* 两路探针不在自检表里，必须自己摘；漏了就是 rmmod 后 UAF */
           	if (inp_ok)
