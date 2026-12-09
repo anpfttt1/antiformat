@@ -880,7 +880,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.28-enforce5");
+          MODULE_VERSION("3.29-enforce6");
 
           #define AF_MAX_GUARD 16
 
@@ -3260,6 +3260,13 @@ jobs:
 
           static struct delayed_work af_failsafe;
 
+          /* selftest 异步：写参数只排队，真活在 kworker 里做（详见 selftest 段注释） */
+          static struct work_struct af_st_work;
+          static int af_st_layer;
+
+          /* selftest 异步执行体，实现在 selftest 段，这里只前置声明给 init 用 */
+          static void af_st_workfn(struct work_struct *w);
+
           static void af_failsafe_fn(struct work_struct *w)
           {
           	if (READ_ONCE(af_stopping))
@@ -3484,6 +3491,7 @@ jobs:
 
           	/* 无限重启兜底：到点还没 armed 就退回观测态 */
           	INIT_DELAYED_WORK(&af_failsafe, af_failsafe_fn);
+          	INIT_WORK(&af_st_work, af_st_workfn);
           	if (failsafe_secs)
           		schedule_delayed_work(&af_failsafe,
           				      msecs_to_jiffies((unsigned long)failsafe_secs * 1000));
@@ -3506,6 +3514,7 @@ jobs:
           	WRITE_ONCE(af_stopping, true);
           	cancel_delayed_work_sync(&af_chk);
           	cancel_delayed_work_sync(&af_failsafe);
+          	cancel_work_sync(&af_st_work);
 
           	/* 两路探针不在自检表里，必须自己摘；漏了就是 rmmod 后 UAF */
           	if (inp_ok)
@@ -3682,6 +3691,30 @@ jobs:
           	return rc;
           }
 
+          static void af_st_workfn(struct work_struct *w)
+          {
+          	(void)w;
+          	af_selftest_bio_run(af_st_layer);
+          }
+
+          /*
+           * v3.29: selftest 必须异步。
+           *
+           * v3.28 直接在 param 写入上下文里同步干这些活：bioset_init、GFP_KERNEL 的
+           * bio 分配、拿 completion 等 10 秒。写 sysfs 是持着 kernfs 锁进来的，一次
+           * 直接内存回收（回收要写回 -> 提交 IO）或者一次长等待，就足以让所有写
+           * sysfs 的进程一起卡住，最后整机被 wdtk 复位 —— 实测 echo 1 > selftest
+           * 直接硬复位、pstore 无 panic。
+           *
+           * 现在写参数只做一件事：把层号记下来，排进 kworker，立刻返回 0。真正提交
+           * 假 bio 在进程上下文里跑，不持任何 fs 锁，卡住也只卡一个 worker。
+           */
+          static void af_selftest_schedule(int layer)
+          {
+          	af_st_layer = (layer == 2) ? 2 : 1;
+          	schedule_work(&af_st_work);
+          }
+
           static int af_selftest_set(const char *val, const struct kernel_param *kp)
           {
           	int v = 0;
@@ -3691,7 +3724,8 @@ jobs:
           		return -EINVAL;
           	if (!v)
           		return 0;
-          	return af_selftest_bio_run(v);
+          	af_selftest_schedule(v);
+          	return 0;
           }
 
           static const struct kernel_param_ops af_selftest_ops = {
