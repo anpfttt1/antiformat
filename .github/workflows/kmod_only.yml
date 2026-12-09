@@ -876,13 +876,17 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.21-dry");
+          MODULE_VERSION("3.21-dry2");
 
           #define AF_MAX_GUARD 16
 
           /* ---------------- 参数 ------------- */
 
-          static bool selfpin = true;
+          /*
+           * 测试阶段默认 0：允许 rmmod 热换版，不必每改一行就重启一次。
+           * 转 enforce 前把这里改回 true —— 打开后 refcnt 被顶住，rmmod 恒定 EBUSY。
+           */
+          static bool selfpin;
           module_param(selfpin, bool, 0444);
           MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (debug)");
 
@@ -3250,6 +3254,12 @@ jobs:
           	/* 先停自检，否则下面的 unregister 会被自己判成攻击 */
           	WRITE_ONCE(af_stopping, true);
           	cancel_delayed_work_sync(&af_chk);
+
+          	/* 两路探针不在自检表里，必须自己摘；漏了就是 rmmod 后 UAF */
+          	if (inp_ok)
+          		unregister_kprobe(&kp_inp);
+          	if (sbio_ok)
+          		unregister_kprobe(&kp_sbio);
 
           	/* debugfs 闸先摘，摘完再动其余探针 */
           	if (dbgw_ok)
