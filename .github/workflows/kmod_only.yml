@@ -857,6 +857,9 @@ jobs:
           #include <linux/uaccess.h>
           #include <linux/workqueue.h>
           #include <linux/irqflags.h>
+          #include <linux/stat.h>
+          #include <linux/blkdev.h>
+          #include <linux/bio.h>
 
           /*
            * GKI 把 VFS 内部符号收进私有命名空间，不声明 import 的话 modpost 直接报
@@ -873,7 +876,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.19");
+          MODULE_VERSION("3.20-probe");
 
           #define AF_MAX_GUARD 16
 
@@ -1530,7 +1533,92 @@ jobs:
           		WRITE_ONCE(deny_ts, jiffies);
           		atomic_set(&deny_hits, 0);
           	}
-          	return atomic_inc_return(&deny_hits) > 50000;
+          	return atomic_inc_return(&deny_hits) > 200;
+          }
+
+          /* ===================== v3.20-probe：纯观测 =====================
+           *
+           * 这一版不加任何拦截，只回答三个问题：
+           *   ① 谁在用 MAY_WRITE 打开块设备（inode_permission 路径到底会不会被 chmod 带进来）
+           *   ② 运行期有没有整盘写，整盘写的 disk_name 到底长什么样（sdc 还是 mmcblk0）
+           *   ③ 这些动作集中在开机的哪个阶段
+           *
+           * 输出一律走 dmesg，tag 固定 "afprobe:"，抓取命令：
+           *     su -c "dmesg | grep afprobe"
+           * 探针不加入 af_hook_tab，注册失败也只是少一条数据，不会触发 tamper 自检。
+           */
+
+          static atomic_long_t probe_inp      = ATOMIC_LONG_INIT(0);
+          static atomic_long_t probe_sbio     = ATOMIC_LONG_INIT(0);
+          static atomic_long_t probe_whole    = ATOMIC_LONG_INIT(0);
+
+          static bool inp_ok;
+          static bool sbio_ok;
+
+          static const char *af_bdev_name(struct block_device *bdev)
+          {
+          	if (!bdev || !bdev->bd_disk)
+          		return "?";
+          	return bdev->bd_disk->disk_name;
+          }
+
+          /*
+           * inode_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
+           *   x1 = inode, x2 = mask
+           * 只关心块设备 + MAY_WRITE，其余立刻返回，热路径开销是一次比较。
+           */
+          static int pre_inperm(struct kprobe *p, struct pt_regs *regs)
+          {
+          	struct inode *inode = (struct inode *)regs->regs[1];
+          	struct block_device *bdev;
+          	int mask = (int)regs->regs[2];
+
+          	if (!inode || !S_ISBLK(inode->i_mode))
+          		return 0;
+          	if (!(mask & MAY_WRITE))
+          		return 0;
+
+          	bdev = inode->i_bdev;
+          	atomic_long_inc(&probe_inp);
+          	pr_info_ratelimited("afprobe: inperm MAY_WRITE dev=%s partno=%u pid=%d comm=%s n=%ld\n",
+          			    af_bdev_name(bdev),
+          			    bdev ? bdev->bd_partno : 0,
+          			    current->pid, current->comm,
+          			    atomic_long_read(&probe_inp));
+          	return 0;
+          }
+
+          /*
+           * submit_bio(struct bio *bio)
+           *   x0 = bio
+           * 只记录「写」且「整盘（bd_partno == 0）」的提交。
+           * 正常系统运行期这条应该一次都不出现；出现就是有人在打洞，或者我们对整盘的判断有误。
+           */
+          static int pre_sbio(struct kprobe *p, struct pt_regs *regs)
+          {
+          	struct bio *bio = (struct bio *)regs->regs[0];
+          	struct block_device *bdev;
+          	unsigned int op;
+
+          	if (!bio)
+          		return 0;
+
+          	op = bio_op(bio);
+          	if (!op_is_write(op))
+          		return 0;
+
+          	atomic_long_inc(&probe_sbio);
+          	bdev = bio->bi_bdev;
+          	if (!bdev || bdev->bd_partno != 0)
+          		return 0;
+
+          	atomic_long_inc(&probe_whole);
+          	pr_info_ratelimited("afprobe: sbio_whole dev=%s op=%u sect=%llu pid=%d comm=%s n=%ld\n",
+          			    af_bdev_name(bdev), op,
+          			    (unsigned long long)bio->bi_iter.bi_sector,
+          			    current->pid, current->comm,
+          			    atomic_long_read(&probe_whole));
+          	return 0;
           }
 
           /* 块设备 ioctl cmd 取值 */
@@ -2962,6 +3050,8 @@ jobs:
            *   只在 debugfs 写入时触发，热路径无影响。
            */
 
+          static struct kprobe kp_inp;
+          static struct kprobe kp_sbio;
           static struct kprobe kp_dbgw;
 
           static int pre_dbgw(struct kprobe *p, struct pt_regs *regs)
@@ -3068,6 +3158,10 @@ jobs:
           	af_hook("__arm64_sys_finit_module", &kp_fmod, pre_finit_module, "finit_module", &fmod_ok);
           	af_hook("__arm64_sys_init_module",  &kp_imod, pre_init_module,  "init_module",  &imod_ok);
 
+          	/* ---- v3.20-probe：两路只读探针，不进 self-check 表 ---- */
+          	af_hook("inode_permission", &kp_inp,  pre_inperm, "probe-inp",  &inp_ok);
+          	af_hook("submit_bio",       &kp_sbio, pre_sbio,   "probe-sbio", &sbio_ok);
+
           	/* ---- 第 11 路：debugfs kprobes/enabled 写入闸 ---- */
           	af_hook("full_proxy_write", &kp_dbgw, pre_dbgw, "kprobes-en", &dbgw_ok);
 
@@ -3083,6 +3177,7 @@ jobs:
           		READ_ONCE(guard_pid_cnt), READ_ONCE(route_mask),
           		bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
           		unl_ok, rmd_ok, rna_ok, rn2_ok, dbgw_ok, moddir_str);
+          	pr_info("antiformat: probe inp=%d sbio=%d\n", inp_ok, sbio_ok);
           	return 0;
           }
 
