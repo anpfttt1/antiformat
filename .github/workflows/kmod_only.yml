@@ -876,7 +876,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.20-probe");
+          MODULE_VERSION("3.20-probe2");
 
           #define AF_MAX_GUARD 16
 
@@ -1570,7 +1570,7 @@ jobs:
           static int pre_inperm(struct kprobe *p, struct pt_regs *regs)
           {
           	struct inode *inode = (struct inode *)regs->regs[1];
-          	struct block_device *bdev;
+          	dev_t rdev;
           	int mask = (int)regs->regs[2];
 
           	if (!inode || !S_ISBLK(inode->i_mode))
@@ -1578,11 +1578,10 @@ jobs:
           	if (!(mask & MAY_WRITE))
           		return 0;
 
-          	bdev = I_BDEV(inode);
+          	rdev = inode->i_rdev;
           	atomic_long_inc(&probe_inp);
-          	pr_info_ratelimited("afprobe: inperm MAY_WRITE dev=%s partno=%u pid=%d comm=%s n=%ld\n",
-          			    af_bdev_name(bdev),
-          			    bdev ? bdev->bd_partno : 0,
+          	pr_info_ratelimited("afprobe: inperm MAY_WRITE %u:%u pid=%d comm=%s n=%ld\n",
+          			    MAJOR(rdev), MINOR(rdev),
           			    current->pid, current->comm,
           			    atomic_long_read(&probe_inp));
           	return 0;
@@ -1609,11 +1608,15 @@ jobs:
 
           	atomic_long_inc(&probe_sbio);
           	bdev = bio->bi_bdev;
-          	if (!bdev || bdev->bd_partno != 0)
+          	if (!bdev)
+          		return 0;
+          	/* only real whole disks (sda/sdb/sdc), dm is 254 and partitions are 259 */
+          	if (MAJOR(bdev->bd_dev) != 8)
           		return 0;
 
           	atomic_long_inc(&probe_whole);
-          	pr_info_ratelimited("afprobe: sbio_whole dev=%s op=%u sect=%llu pid=%d comm=%s n=%ld\n",
+          	pr_info_ratelimited("afprobe: sbio_whole %u:%u dev=%s op=%u sect=%llu pid=%d comm=%s n=%ld\n",
+          			    MAJOR(bdev->bd_dev), MINOR(bdev->bd_dev),
           			    af_bdev_name(bdev), op,
           			    (unsigned long long)bio->bi_iter.bi_sector,
           			    current->pid, current->comm,
