@@ -880,7 +880,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.31-enforce8");
+          MODULE_VERSION("3.32-enforce9");
 
           #define AF_MAX_GUARD 16
 
@@ -3645,17 +3645,26 @@ jobs:
           	 * submit_bio 的函数体一行都不执行，这个假 bdev 永远不会被解引用；
           	 * 一旦漏拦，内核会在 bdev_get_queue() 上干净地空指针 panic —— 那时
           	 * 一个字节都还没写出去，不会碰到任何真实数据。
+          	 *
+          	 * v3.32 关键修复：bio_alloc_bioset 必须传 NULL bdev。6.6 的 bio_init()
+          	 * 在 CONFIG_BLK_CGROUP=y 时只要 bdev 非空就调用 bio_associate_blkg()，
+          	 * 它会解引用 bio->bi_bdev->bd_disk->queue。假 bdev 的 bd_disk 是 NULL，
+          	 * 传进去等于在“分配 bio”这步就先空指针了（实测 layer=4 直接复位）。
+          	 * 传 NULL 会跳过 blkg 关联（bi_blkg 保持 NULL），分配成功后我们再手动
+          	 * 把 bi_bdev 指回假 bdev —— af_sbio_check 只读 bd_dev/bd_partno，
+          	 * 判定不受影响；漏拦时的解引用信号也仍然成立。
           	 */
           	memset(&fake_bdev, 0, sizeof(fake_bdev));
           	fake_bdev.bd_dev = MKDEV(8, 32);
           	fake_bdev.bd_partno = 0;
 
-          	bio = bio_alloc_bioset(&fake_bdev, 1, REQ_OP_WRITE, GFP_KERNEL, &af_sb_bs);
+          	bio = bio_alloc_bioset(NULL, 1, REQ_OP_WRITE, GFP_KERNEL, &af_sb_bs);
           	pr_info("antiformat: st[s3] bio=%px\n", bio);
           	if (!bio) {
           		pr_err("antiformat: selftest bio_alloc_bioset 失败\n");
           		return -ENOMEM;
           	}
+          	bio->bi_bdev = &fake_bdev;
 
           	if (layer == 4) {
           		bio_put(bio);
