@@ -859,6 +859,7 @@ jobs:
           #include <linux/irqflags.h>
           #include <linux/stat.h>
           #include <linux/blkdev.h>
+          #include <linux/blk_types.h>
           #include <linux/bio.h>
 
           /*
@@ -876,7 +877,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.24-enforce2");
+          MODULE_VERSION("3.25-enforce3");
 
           #define AF_MAX_GUARD 16
 
@@ -904,7 +905,7 @@ jobs:
            *   bit0 blkroset   bit1 bwrite(默认关) bit2 bwipe  bit3 bsys
            *   bit4 setflags   bit5 bfalloc         bit6 unlink  bit7 rename
            *   bit8 finit_module  bit9 init_module
-           * 默认 0x3fd。某条路误伤正常业务时单独关掉，不用重编模块。
+           * 默认 0x3ff = 十路全开。某条路误伤正常业务时单独关掉，不用重编模块。
            */
           /*
            * bit0 BLKROSET(0)  bit1 裸块写  bit2 wipe ioctl  bit3 bpf  bit4 setflags
@@ -940,9 +941,9 @@ jobs:
           	.get = param_get_uint,
           };
 
-          static uint route_mask = 0x3fd;
+          static uint route_mask = 0x3ff;
           module_param_cb(route_mask, &af_guarded_ops, &route_mask, 0644);
-          MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x3f");
+          MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x3ff (all on)");
 
           /* 模块目录名，用于第 5 路判断 chattr 目标。afd 启动时可以改写。 */
           static char moddir_str[32] = "fontpkg";
@@ -988,12 +989,14 @@ jobs:
           static atomic_long_t deny_rn    = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_md    = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_kd    = ATOMIC_LONG_INIT(0);
+          static atomic_long_t deny_sbio  = ATOMIC_LONG_INIT(0);
 
           /* dry-run 判定计数。声明提前，stats_get() 在文件前部就要读，C 不允许先用后声明 */
           static atomic_long_t dry_deny  = ATOMIC_LONG_INIT(0);
           static atomic_long_t dry_allow = ATOMIC_LONG_INIT(0);
           static atomic_long_t probe_inp  = ATOMIC_LONG_INIT(0);
           static atomic_long_t probe_sbio = ATOMIC_LONG_INIT(0);
+          static atomic_long_t probe_bwr  = ATOMIC_LONG_INIT(0);
           static atomic_long_t failsafe_hits = ATOMIC_LONG_INIT(0);
 
           /* 各路 kprobe 的挂载状态，status 参数要读，先声明 */
@@ -1289,7 +1292,7 @@ jobs:
           {
           	return scnprintf(buf, PAGE_SIZE,
           			 "ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld rm=%ld rn=%ld md=%ld kd=%ld "
-          			 "drydeny=%ld dryallow=%ld inp=%ld sbio=%ld failsafe=%ld\n",
+          			 "drydeny=%ld dryallow=%ld inp=%ld sbio=%ld sbd=%ld bwrd=%ld failsafe=%ld\n",
           			 atomic_long_read(&deny_ro),
           			 atomic_long_read(&deny_wr),
           			 atomic_long_read(&deny_wipe),
@@ -1304,6 +1307,8 @@ jobs:
           			 atomic_long_read(&dry_allow),
           			 atomic_long_read(&probe_inp),
           			 atomic_long_read(&probe_sbio),
+          			 atomic_long_read(&deny_sbio),
+          			 atomic_long_read(&probe_bwr),
           			 atomic_long_read(&failsafe_hits));
           }
 
@@ -1722,14 +1727,31 @@ jobs:
 
           	atomic_long_inc(&probe_sbio);
 
-          	atomic_long_inc(&dry_deny);
-          	pr_info_ratelimited("afdry: sbio WHOLE %u:%u part=%u dev=%s op=%u sect=%llu pid=%d comm=%s would=DENY n=%ld\n",
-          			    MAJOR(bdev->bd_dev), MINOR(bdev->bd_dev),
-          			    bdev->bd_partno, af_bdev_name(bdev), op,
+          	if (!READ_ONCE(enforce)) {
+          		atomic_long_inc(&dry_deny);
+          		pr_info_ratelimited("afdry: sbio WHOLE %u:%u part=%u dev=%s op=%u sect=%llu pid=%d comm=%s would=DENY n=%ld\n",
+          				    MAJOR(bdev->bd_dev), MINOR(bdev->bd_dev),
+          				    bdev->bd_partno, af_bdev_name(bdev), op,
+          				    (unsigned long long)bio->bi_iter.bi_sector,
+          				    current->pid, current->comm,
+          				    atomic_long_read(&dry_deny));
+          		return 0;
+          	}
+
+          	/*
+          	 * 真拦：以 BLK_STS_IOERR 直接把 bio 完结掉，再让 kprobe 吃掉原函数。
+          	 * 必须先 bio_endio，否则上层（fsync/提交者）永远等不到完成，整条
+          	 * 内核线程挂死在这一个 bio 上。返回 1 才不会继续下发。
+          	 */
+          	bio->bi_status = BLK_STS_IOERR;
+          	bio_endio(bio);
+          	atomic_long_inc(&deny_sbio);
+          	pr_warn_ratelimited("antiformat: WHOLE disk write killed dev=%s op=%u sect=%llu pid=%d comm=%s total=%ld\n",
+          			    af_bdev_name(bdev), op,
           			    (unsigned long long)bio->bi_iter.bi_sector,
           			    current->pid, current->comm,
-          			    atomic_long_read(&dry_deny));
-          	return 0;
+          			    atomic_long_read(&deny_sbio));
+          	return 1;
           }
 
           /* 块设备 ioctl cmd 取值 */
@@ -1854,21 +1876,38 @@ jobs:
            *   ssize_t blkdev_write_iter(struct kiocb *iocb, struct iov_iter *from)
            *
            * 任何直接写裸块设备的动作。普通文件写入、/dev/null、管道都不经过这里，
-           * 只有 open("/dev/block/...") 之后 write 才会走到，所以不做条件判断。
+           * 只有 open("/dev/block/...") 之后 write 才会走到。
            *
-           * v3.12 起这一路默认关闭（route_mask bit1 = 0）。
+           * v3.25 把这一路打开（route_mask bit1 = 1），但补了两条约束才敢开：
+           *   1) 只拦 sd 分区与整盘（PART/WHOLE），白名单分区和 OTHER（dm/loop/zram）
+           *      一律放行 —— 否则 userdata 上任何一次裸写都会被误伤；
+           *   2) 受 enforce 控制。enforce=0 时只记 bwrd 计数不拦，可以干跑观察。
            *
-           * 原因不是"怕误伤"这么含糊：开机时联发科的 mtectrl 就在写裸块设备，OTA、
-           * 格式化、工厂测试也全走这里。而这一路本身是第二道防线 —— 分区已经是只读
-           * 的，dd 写到 open() 之后、blkdev_write_iter 之前就被 -EROFS 挡住了。只有
-           * 分区被解锁之后裸块写才有意义，而解锁走 blkdev_ioctl，那一路照样拦。
-           *
-           * 也就是说：关掉它，第一道防线还在；不关它，第一个开机就会崩。
-           * 需要的时候 echo 1019 > route_mask 随时打开。
+           * 它本质是第 1 道的冗余：分区只读时 dd 在 open() 就被 -EROFS 或第 1 道挡掉，
+           * 根本走不到这里。真正用到它的是"fd 已经打开、分区随后又被解锁"的边角场景。
            */
           static int pre_bwrite(struct kprobe *p, struct pt_regs *regs)
           {
+          	struct kiocb *iocb = (struct kiocb *)regs->regs[0];
+          	struct file *f;
+          	dev_t d;
+          	int cls;
+
           	if (!(READ_ONCE(route_mask) & 0x2))
+          		return 0;
+
+          	f = iocb ? iocb->ki_filp : NULL;
+          	if (!f || !f->f_inode)
+          		return 0;
+
+          	d = f->f_inode->i_rdev;
+          	cls = af_classify(d);
+          	if (cls == AFV_ALLOW || cls == AFV_OTHER)
+          		return 0;
+
+          	atomic_long_inc(&probe_bwr);
+
+          	if (!READ_ONCE(enforce))
           		return 0;
 
           	if (deny_storm()) {
@@ -1882,9 +1921,9 @@ jobs:
           		return 0;
           	}
           	atomic_long_inc(&deny_wr);
-          	pr_info_ratelimited("antiformat: raw block write denied pid %d (%s) total %ld\n",
-          			    current->pid, current->comm,
-          			    atomic_long_read(&deny_wr));
+          	pr_info_ratelimited("antiformat: raw block write denied pid %d (%s) dev=%u:%u cls=%s total %ld\n",
+          			    current->pid, current->comm, MAJOR(d), MINOR(d),
+          			    afv_name[cls], atomic_long_read(&deny_wr));
           	return 1;
           }
 
