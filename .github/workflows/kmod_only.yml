@@ -876,7 +876,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.21-dry4");
+          MODULE_VERSION("3.22-enforce1");
 
           #define AF_MAX_GUARD 16
 
@@ -887,6 +887,15 @@ jobs:
            * 转 enforce 前把这里改回 true —— 打开后 refcnt 被顶住，rmmod 恒定 EBUSY。
            */
           static bool selfpin;
+
+          /*
+           * enforce=0 时退回纯观测，判定照跑但一律放行；=1 才真的回 -EACCES。
+           * 测试期给 0644，拦出问题可以一句 echo 0 立刻退回观测态，不必重编重载。
+           * 转正式版前这里要收紧到 0400。
+           */
+          static bool enforce = true;
+          module_param(enforce, bool, 0644);
+          MODULE_PARM_DESC(enforce, "1 = actually deny, 0 = dry-run observe only");
           module_param(selfpin, bool, 0444);
           MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (debug)");
 
@@ -1254,7 +1263,7 @@ jobs:
           			 "denied_sig=%ld denied_nokp=%ld route=0x%x "
           			 "bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d "
           			 "fmod=%d imod=%d allow_dirs=%d "
-          			 "armed=%u tamper_action=%u tamper=%ld bypass=%u\n",
+          			 "armed=%u tamper_action=%u tamper=%ld bypass=%u enforce=%d\n",
           			 selfpin, module_refcount(THIS_MODULE),
           			 sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt),
           			 atomic_long_read(&denied_sig),
@@ -1264,7 +1273,8 @@ jobs:
           			 unl_ok, rmd_ok, rna_ok, rn2_ok,
           			 fmod_ok, imod_ok, af_dirs_cnt,
           			 READ_ONCE(armed), READ_ONCE(tamper_action),
-          			 atomic_long_read(&tamper_hits), READ_ONCE(bypass));
+          			 atomic_long_read(&tamper_hits), READ_ONCE(bypass),
+          			 READ_ONCE(enforce));
           }
 
           static const struct kernel_param_ops status_ops = {
@@ -1647,6 +1657,20 @@ jobs:
           	}
 
           	atomic_long_inc(&dry_deny);
+
+          	if (READ_ONCE(enforce)) {
+          		if (deny_return(regs, -EACCES)) {
+          			pr_info_ratelimited("afdry: inperm %u:%u cls=%s pid=%d comm=%s BLOCKED n=%ld\n",
+          					    MAJOR(rdev), MINOR(rdev), afv_name[cls],
+          					    current->pid, current->comm,
+          					    atomic_long_read(&dry_deny));
+          			return 0;
+          		}
+          		/* LR 不合法，跳不了，宁可放行也不能乱跳 */
+          		pr_warn_ratelimited("afdry: inperm %u:%u deny_return failed, passed\n",
+          				    MAJOR(rdev), MINOR(rdev));
+          	}
+
           	pr_info_ratelimited("afdry: inperm %u:%u cls=%s pid=%d comm=%s would=DENY n=%ld\n",
           			    MAJOR(rdev), MINOR(rdev), afv_name[cls],
           			    current->pid, current->comm,
