@@ -877,7 +877,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.25-enforce3");
+          MODULE_VERSION("3.26-enforce3b");
 
           #define AF_MAX_GUARD 16
 
@@ -1900,8 +1900,29 @@ jobs:
           	if (!f || !f->f_inode)
           		return 0;
 
-          	d = f->f_inode->i_rdev;
+          	/*
+          	 * 取 dev_t 有两条路，实测必须优先走 bd_dev：
+          	 *   f->f_inode 是 devtmpfs 的节点 inode，它的 i_rdev 在部分分区上取不到
+          	 *   （oplusreserve1 8:36 实测 i_rdev 拿到 0，cls 被判成 other 直接放过，
+          	 *   所以第一版第 3 道对它是完全失效的）；
+          	 *   f->f_mapping->host 是 block_device 内嵌的那个 inode，走 I_BDEV
+          	 *   拿 bd_dev 是权威值。
+          	 * bd_dev 取不到时再回退 i_rdev，两个都为 0 就当 other 放行。
+          	 */
+          	d = 0;
+          	if (f->f_mapping && f->f_mapping->host) {
+          		struct block_device *bd = I_BDEV(f->f_mapping->host);
+
+          		if (bd && bd->bd_dev)
+          			d = bd->bd_dev;
+          	}
+          	if (!d)
+          		d = f->f_inode->i_rdev;
           	cls = af_classify(d);
+          	pr_info_ratelimited("antiformat: bwrite probe dev=%u:%u irdev=%u:%u cls=%s pos=%lld\n",
+          			    MAJOR(d), MINOR(d), MAJOR(f->f_inode->i_rdev),
+          			    MINOR(f->f_inode->i_rdev), afv_name[cls],
+          			    (long long)iocb->ki_pos);
           	if (cls == AFV_ALLOW || cls == AFV_OTHER)
           		return 0;
 
