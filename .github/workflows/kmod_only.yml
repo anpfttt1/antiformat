@@ -3562,7 +3562,7 @@ jobs:
           		pr_info("antiformat: SELFTEST = HOOK-NOT-HIT\n");
 
           out_put:
-          	blkdev_put(bdev, BLK_OPEN_READ);
+          	blkdev_put(bdev, NULL);
           	return rc;
           }
 
