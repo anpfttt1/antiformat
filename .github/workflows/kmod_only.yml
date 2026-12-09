@@ -876,7 +876,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.23-enforce1c");
+          MODULE_VERSION("3.24-enforce2");
 
           #define AF_MAX_GUARD 16
 
@@ -1764,10 +1764,22 @@ jobs:
           static int pre_blkioctl(struct kprobe *p, struct pt_regs *regs)
           {
           	unsigned long cmd, arg;
+          	struct block_device *bdev;
+          	dev_t bindev;
+          	int bcls;
           	int val;
 
           	if (!(READ_ONCE(route_mask) & 0x5))
           		return 0;
+
+          	/*
+          	 * x0 恒为 bdev：4 参是 (bdev, mode, cmd, arg)，3 参是 (bdev, cmd, arg)。
+          	 * discard/zeroout 必须按分区白名单放行，否则 vold 的 fstrim 打
+          	 * userdata 会被误拦，日志里天天刷 EPERM 且影响闪存回收。
+          	 */
+          	bdev = (struct block_device *)regs->regs[0];
+          	bindev = (bdev && bdev->bd_disk) ? READ_ONCE(bdev->bd_dev) : 0;
+          	bcls = bindev ? af_classify(bindev) : AFV_OTHER;
 
           	if (regs->regs[2] <= 0xffff) {
           		cmd = regs->regs[2];
@@ -1813,6 +1825,8 @@ jobs:
           	case AF_BLKZEROOUT:
           	case AF_BLKPG:
           		if (!(READ_ONCE(route_mask) & 0x4))
+          			return 0;
+          		if (bcls == AFV_ALLOW)
           			return 0;
           		if (deny_storm()) {
           			pr_warn_ratelimited("antiformat: storm, wipe ioctl pass-through\n");
