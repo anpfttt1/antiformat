@@ -880,7 +880,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.32-enforce9");
+          MODULE_VERSION("3.33-enforce10");
 
           #define AF_MAX_GUARD 16
 
@@ -1765,8 +1765,9 @@ jobs:
            * submit_bio_noacct，submit_bio 只是外面一层壳。恶意 ko 构造完 bio 后
            * 调哪个都有可能，所以两层都要挂，判定逻辑一模一样。
            */
-          static int af_sbio_check(struct bio *bio, const char *tag, atomic_long_t *hit)
+          static int af_sbio_check(struct pt_regs *regs, const char *tag, atomic_long_t *hit)
           {
+          	struct bio *bio = (struct bio *)regs->regs[0];
           	struct block_device *bdev;
           	unsigned int op;
 
@@ -1806,6 +1807,24 @@ jobs:
           	 * 少了 endio，上层（fsync / 提交者）永远等不到完成，整条内核线程
           	 * 就挂死在这一个 bio 上；返回 1 才不会继续往下发。
           	 */
+          	/*
+          	 * v3.33 关键修复：必须 deny_return 把 PC 指回 LR，再 return 1。
+          	 *
+          	 * 只 return 1 而不改 PC，ARM64 kprobe 会认为"handler 自己处理好了"，
+          	 * 跳过单步、原地继续 —— 可 PC 还停在 BRK 上，BRK 立刻再次陷入，
+          	 * pre_handler 再次进来，形成无限重入。函数体一行都没执行（所以不会
+          	 * 空指针），但调用者永远回不来，一个 CPU 被钉死在陷阱里：实测
+          	 * hit_noacct 每秒涨 140 万，kworker 卡死、load 20+，而且
+          	 * "st[s5] submit returned" 永远打不出来。
+          	 *
+          	 * deny_return 失败（LR 不合法）时宁可放行 —— 放行最多漏一次写，
+          	 * 裸 return 1 会把整台机器拖进死循环。
+          	 */
+          	if (!deny_return(regs, -EPERM)) {
+          		pr_warn_ratelimited("antiformat: %s deny_return failed, passed\n", tag);
+          		return 0;
+          	}
+
           	af_kill_bio(bio);
           	atomic_long_inc(&deny_sbio);
           	pr_warn_ratelimited("antiformat: WHOLE disk write killed at %s dev=%s op=%u sect=%llu pid=%d comm=%s total=%ld\n",
@@ -1819,13 +1838,13 @@ jobs:
           static int pre_sbio(struct kprobe *p, struct pt_regs *regs)
           {
           	(void)p;
-          	return af_sbio_check((struct bio *)regs->regs[0], "submit_bio", &hit_sbio);
+          	return af_sbio_check(regs, "submit_bio", &hit_sbio);
           }
 
           static int pre_sbio2(struct kprobe *p, struct pt_regs *regs)
           {
           	(void)p;
-          	return af_sbio_check((struct bio *)regs->regs[0], "noacct", &hit_sbio2);
+          	return af_sbio_check(regs, "noacct", &hit_sbio2);
           }
 
           /* 块设备 ioctl cmd 取值 */
