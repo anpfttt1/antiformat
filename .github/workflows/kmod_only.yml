@@ -863,6 +863,7 @@ jobs:
           #include <linux/bio.h>
           #include <linux/completion.h>
           #include <linux/mm.h>
+          #include <linux/irq_work.h>
 
           /*
            * GKI 把 VFS 内部符号收进私有命名空间，不声明 import 的话 modpost 直接报
@@ -879,7 +880,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.27-enforce4");
+          MODULE_VERSION("3.28-enforce5");
 
           #define AF_MAX_GUARD 16
 
@@ -1000,6 +1001,16 @@ jobs:
           static atomic_long_t probe_sbio = ATOMIC_LONG_INIT(0);
           static atomic_long_t probe_bwr  = ATOMIC_LONG_INIT(0);
           static atomic_long_t failsafe_hits = ATOMIC_LONG_INIT(0);
+
+          /*
+           * 第④道两个挂点的“每次进入”计数。
+           *
+           * probe_sbio 只在判成整盘时才 ++，所以它恒为 0 并不能说明钩子没被调用 ——
+           * v3.27 就是拿它当“钩子是否生效”的证据，结论下错了。
+           * 这两个计数在函数入口第一句就 ++，跟判定无关，才是真正的活性指标。
+           */
+          static atomic_long_t hit_sbio  = ATOMIC_LONG_INIT(0);	/* submit_bio */
+          static atomic_long_t hit_sbio2 = ATOMIC_LONG_INIT(0);	/* submit_bio_noacct */
 
           /* 各路 kprobe 的挂载状态，status 参数要读，先声明 */
           static bool bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok;
@@ -1584,6 +1595,7 @@ jobs:
 
           static bool inp_ok;
           static bool sbio_ok;
+          static bool sbio2_ok;
 
           /* ---------------- dry-run 判定层（只判不拦） ----------------
            *
@@ -1707,14 +1719,62 @@ jobs:
            *   只看 major  -> sdc10(8:42, partno=10) 被当成整盘
            * 两个坑都是实测踩出来的。
            */
-          static int pre_sbio(struct kprobe *p, struct pt_regs *regs)
+          /*
+           * 拦下来之后怎么完结那个 bio。
+           *
+           * kprobe 的 pre_handler 跑在禁抢占上下文里，bio_endio() 会一路走到
+           * bio_free -> mempool_free / bvec_free，池子一旦见底就 might_sleep，
+           * 在那儿睡下去是 BUG 不是等一会。所以主线走 irq_work 延后，等到
+           * 允许睡眠的上下文再 endio；只有 kmalloc(GFP_ATOMIC) 都失败这种极端
+           * 情况才退回同步路径 —— 漏拦比偶发一次 BUG 更危险。
+           */
+          struct af_endio_w {
+          	struct irq_work work;
+          	struct bio *bio;
+          };
+
+          static void af_endio_worker(struct irq_work *w)
           {
-          	struct bio *bio = (struct bio *)regs->regs[0];
+          	struct af_endio_w *ew = container_of(w, struct af_endio_w, work);
+          	struct bio *bio = ew->bio;
+
+          	kfree(ew);
+          	bio->bi_status = BLK_STS_IOERR;
+          	bio_endio(bio);
+          }
+
+          static void af_kill_bio(struct bio *bio)
+          {
+          	struct af_endio_w *ew = kmalloc(sizeof(*ew), GFP_ATOMIC);
+
+          	if (ew) {
+          		ew->bio = bio;
+          		init_irq_work(&ew->work, af_endio_worker);
+          		irq_work_queue(&ew->work);
+          		return;
+          	}
+
+          	bio->bi_status = BLK_STS_IOERR;
+          	bio_endio(bio);
+          }
+
+          /*
+           * 第④道的判定主体，两层挂点共用。
+           *
+           * v3.27 只挂 submit_bio。但 f2fs 的数据写、dm 的转发，绝大部分直接走
+           * submit_bio_noacct，submit_bio 只是外面一层壳。恶意 ko 构造完 bio 后
+           * 调哪个都有可能，所以两层都要挂，判定逻辑一模一样。
+           */
+          static int af_sbio_check(struct bio *bio, const char *tag, atomic_long_t *hit)
+          {
           	struct block_device *bdev;
           	unsigned int op;
 
           	if (!bio)
           		return 0;
+
+          	/* 活性计数放最前面，跟判定无关：只要函数被调用就 +1 */
+          	atomic_long_inc(hit);
 
           	op = bio_op(bio);
           	if (!op_is_write(op))
@@ -1731,7 +1791,8 @@ jobs:
 
           	if (!READ_ONCE(enforce)) {
           		atomic_long_inc(&dry_deny);
-          		pr_info_ratelimited("afdry: sbio WHOLE %u:%u part=%u dev=%s op=%u sect=%llu pid=%d comm=%s would=DENY n=%ld\n",
+          		pr_info_ratelimited("afdry: sbio[%s] WHOLE %u:%u part=%u dev=%s op=%u sect=%llu pid=%d comm=%s would=DENY n=%ld\n",
+          				    tag,
           				    MAJOR(bdev->bd_dev), MINOR(bdev->bd_dev),
           				    bdev->bd_partno, af_bdev_name(bdev), op,
           				    (unsigned long long)bio->bi_iter.bi_sector,
@@ -1741,19 +1802,30 @@ jobs:
           	}
 
           	/*
-          	 * 真拦：以 BLK_STS_IOERR 直接把 bio 完结掉，再让 kprobe 吃掉原函数。
-          	 * 必须先 bio_endio，否则上层（fsync/提交者）永远等不到完成，整条
-          	 * 内核线程挂死在这一个 bio 上。返回 1 才不会继续下发。
+          	 * 真拦：让 bio 以 BLK_STS_IOERR 完结，再让 kprobe 吃掉原函数。
+          	 * 少了 endio，上层（fsync / 提交者）永远等不到完成，整条内核线程
+          	 * 就挂死在这一个 bio 上；返回 1 才不会继续往下发。
           	 */
-          	bio->bi_status = BLK_STS_IOERR;
-          	bio_endio(bio);
+          	af_kill_bio(bio);
           	atomic_long_inc(&deny_sbio);
-          	pr_warn_ratelimited("antiformat: WHOLE disk write killed dev=%s op=%u sect=%llu pid=%d comm=%s total=%ld\n",
-          			    af_bdev_name(bdev), op,
+          	pr_warn_ratelimited("antiformat: WHOLE disk write killed at %s dev=%s op=%u sect=%llu pid=%d comm=%s total=%ld\n",
+          			    tag, af_bdev_name(bdev), op,
           			    (unsigned long long)bio->bi_iter.bi_sector,
           			    current->pid, current->comm,
           			    atomic_long_read(&deny_sbio));
           	return 1;
+          }
+
+          static int pre_sbio(struct kprobe *p, struct pt_regs *regs)
+          {
+          	(void)p;
+          	return af_sbio_check((struct bio *)regs->regs[0], "submit_bio", &hit_sbio);
+          }
+
+          static int pre_sbio2(struct kprobe *p, struct pt_regs *regs)
+          {
+          	(void)p;
+          	return af_sbio_check((struct bio *)regs->regs[0], "noacct", &hit_sbio2);
           }
 
           /* 块设备 ioctl cmd 取值 */
@@ -3284,6 +3356,7 @@ jobs:
 
           static struct kprobe kp_inp;
           static struct kprobe kp_sbio;
+          static struct kprobe kp_sbio2;
           static struct kprobe kp_dbgw;
 
           static int pre_dbgw(struct kprobe *p, struct pt_regs *regs)
@@ -3392,7 +3465,14 @@ jobs:
 
           	/* ---- v3.20-probe：两路只读探针，不进 self-check 表 ---- */
           	af_hook("inode_permission", &kp_inp,  pre_inperm, "probe-inp",  &inp_ok);
-          	af_hook("submit_bio",       &kp_sbio, pre_sbio,   "probe-sbio", &sbio_ok);
+
+          	/*
+          	 * 第④道双层挂点。
+          	 * submit_bio 是外层壳，submit_bio_noacct 才是 f2fs/dm 实际走的路径，
+          	 * 两个都要挂：谁先命中谁先拦，第一层拦住了第二层根本不会进来。
+          	 */
+          	af_hook("submit_bio",        &kp_sbio,  pre_sbio,  "sbio",   &sbio_ok);
+          	af_hook("submit_bio_noacct", &kp_sbio2, pre_sbio2, "noacct", &sbio2_ok);
 
           	/* ---- 第 11 路：debugfs kprobes/enabled 写入闸 ---- */
           	af_hook("full_proxy_write", &kp_dbgw, pre_dbgw, "kprobes-en", &dbgw_ok);
@@ -3416,7 +3496,7 @@ jobs:
           		READ_ONCE(guard_pid_cnt), READ_ONCE(route_mask),
           		bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
           		unl_ok, rmd_ok, rna_ok, rn2_ok, dbgw_ok, moddir_str);
-          	pr_info("antiformat: probe inp=%d sbio=%d\n", inp_ok, sbio_ok);
+          	pr_info("antiformat: probe inp=%d sbio=%d noacct=%d\n", inp_ok, sbio_ok, sbio2_ok);
           	return 0;
           }
 
@@ -3432,6 +3512,8 @@ jobs:
           		unregister_kprobe(&kp_inp);
           	if (sbio_ok)
           		unregister_kprobe(&kp_sbio);
+          	if (sbio2_ok)
+          		unregister_kprobe(&kp_sbio2);
 
           	/* debugfs 闸先摘，摘完再动其余探针 */
           	if (dbgw_ok)
@@ -3500,69 +3582,103 @@ jobs:
           	complete(&c->done);
           }
 
-          static int af_selftest_bio_run(void)
+          static int af_selftest_bio_run(int layer)
           {
-          	struct block_device *bdev;
-          	struct bio *bio;
-          	struct page *page;
+          	static struct block_device fake_bdev;
+          	static struct bio_set af_sb_bs;
+          	static bool bs_ready;
           	struct af_st_ctx ctx;
-          	long sb0, sd0;
+          	struct page *page;
+          	struct bio *bio;
+          	long d0, p0;
           	int rc = 0;
 
-          	bdev = blkdev_get_by_dev(MKDEV(8, 32), BLK_OPEN_READ, NULL, NULL);
-          	if (IS_ERR(bdev)) {
-          		pr_err("antiformat: selftest 拿不到 sdc(8:32) 的 bdev (%ld)\n", PTR_ERR(bdev));
-          		return PTR_ERR(bdev);
+          	if (layer != 2)
+          		layer = 1;
+
+          	/*
+          	 * 前置闸：两层钩子一次都没命中过，说明挂点本身有问题，这时候提交
+          	 * 假 bio 不是“测拦截”，是拿内核赌空指针 —— 直接拒绝。
+          	 */
+          	if (!atomic_long_read(&hit_sbio) && !atomic_long_read(&hit_sbio2)) {
+          		pr_err("antiformat: selftest 拒绝执行：submit_bio / submit_bio_noacct 均无命中记录，先跑活性观察\n");
+          		return -EAGAIN;
           	}
 
-          	bio = bio_alloc(bdev, 1, REQ_OP_WRITE, GFP_KERNEL);
+          	if (!bs_ready) {
+          		rc = bioset_init(&af_sb_bs, 4, 0, BIOSET_NEED_BVECS);
+          		if (rc) {
+          			pr_err("antiformat: selftest bioset_init 失败 %d\n", rc);
+          			return rc;
+          		}
+          		bs_ready = true;
+          	}
+
+          	/*
+          	 * 假 bdev：只填 bd_dev 与 bd_partno，让 af_sbio_check 判成整盘 8:32。
+          	 *
+          	 * 这是在复现威胁模型本身：恶意 ko 手里没有合法的 block_device，它构造
+          	 * 出来的 bio 也一样。第④道有效时 pre_handler 在函数入口 return 1，
+          	 * submit_bio 的函数体一行都不执行，这个假 bdev 永远不会被解引用；
+          	 * 一旦漏拦，内核会在 bdev_get_queue() 上干净地空指针 panic —— 那时
+          	 * 一个字节都还没写出去，不会碰到任何真实数据。
+          	 */
+          	memset(&fake_bdev, 0, sizeof(fake_bdev));
+          	fake_bdev.bd_dev = MKDEV(8, 32);
+          	fake_bdev.bd_partno = 0;
+
+          	bio = bio_alloc_bioset(&fake_bdev, 1, REQ_OP_WRITE, GFP_KERNEL, &af_sb_bs);
           	if (!bio) {
-          		rc = -ENOMEM;
-          		goto out_put;
+          		pr_err("antiformat: selftest bio_alloc_bioset 失败\n");
+          		return -ENOMEM;
           	}
 
           	page = alloc_page(GFP_KERNEL);
           	if (!page) {
           		bio_put(bio);
-          		rc = -ENOMEM;
-          		goto out_put;
+          		return -ENOMEM;
           	}
           	memset(page_address(page), 0x5A, PAGE_SIZE);
 
+          	if (bio_add_page(bio, page, 512, 0) != 512)
+          		pr_warn("antiformat: selftest bio_add_page 未能整块加入\n");
+
           	init_completion(&ctx.done);
           	ctx.status = 0x7f;
-          	sb0 = atomic_long_read(&probe_sbio);
-          	sd0 = atomic_long_read(&deny_sbio);
+          	d0 = atomic_long_read(&deny_sbio);
+          	p0 = atomic_long_read(&probe_sbio);
 
-          	bio_add_page(bio, page, 512, 0);
-          	bio->bi_iter.bi_sector = 10304;	/* oplusreserve1 起始 */
           	bio->bi_private = &ctx;
           	bio->bi_end_io = af_st_endio;
 
-          	pr_info("antiformat: selftest -> sdc(8:32) sect=10304 enforce=%d\n",
-          		READ_ONCE(enforce));
-          	submit_bio(bio);
+          	pr_info("antiformat: selftest layer=%d fake-bdev 8:32 enforce=%d hit(sbio=%ld noacct=%ld)\n",
+          		layer, READ_ONCE(enforce),
+          		atomic_long_read(&hit_sbio), atomic_long_read(&hit_sbio2));
+
+          	if (layer == 2)
+          		submit_bio_noacct(bio);
+          	else
+          		submit_bio(bio);
 
           	if (!wait_for_completion_timeout(&ctx.done, 10 * HZ)) {
-          		pr_err("antiformat: selftest 10s 未收到 endio —— pre_sbio 可能漏了 bio_endio\n");
+          		pr_err("antiformat: selftest 10s 未收到 endio —— deny 分支可能漏了 bio_endio\n");
           		rc = -ETIMEDOUT;
-          		goto out_put;
+          		goto out;
           	}
 
-          	pr_info("antiformat: selftest status=%u probe_sbio %ld->%ld deny_sbio %ld->%ld\n",
-          		ctx.status,
-          		sb0, atomic_long_read(&probe_sbio),
-          		sd0, atomic_long_read(&deny_sbio));
+          	pr_info("antiformat: selftest status=%u deny %ld->%ld probe %ld->%ld\n",
+          		ctx.status, d0, atomic_long_read(&deny_sbio),
+          		p0, atomic_long_read(&probe_sbio));
 
-          	if (atomic_long_read(&deny_sbio) != sd0)
-          		pr_info("antiformat: SELFTEST = DENIED-BY-KPROBE (第④道生效)\n");
-          	else if (atomic_long_read(&probe_sbio) != sb0)
-          		pr_info("antiformat: SELFTEST = PASSED-TO-RO-CHECK status=%u\n", ctx.status);
+          	if (atomic_long_read(&deny_sbio) != d0)
+          		pr_info("antiformat: SELFTEST = DENIED (第④道生效, status=%u)\n", ctx.status);
+          	else if (atomic_long_read(&probe_sbio) != p0)
+          		pr_info("antiformat: SELFTEST = PASSED (进了判定却被放行)\n");
           	else
-          		pr_info("antiformat: SELFTEST = HOOK-NOT-HIT\n");
+          		pr_info("antiformat: SELFTEST = HOOK-NOT-HIT (钩子没进)\n");
 
-          out_put:
-          	blkdev_put(bdev, NULL);
+          out:
+          	__free_page(page);
           	return rc;
           }
 
@@ -3575,13 +3691,33 @@ jobs:
           		return -EINVAL;
           	if (!v)
           		return 0;
-          	return af_selftest_bio_run();
+          	return af_selftest_bio_run(v);
           }
 
           static const struct kernel_param_ops af_selftest_ops = {
           	.set = af_selftest_set,
           };
           module_param_cb(selftest, &af_selftest_ops, NULL, 0644);
+
+          /*
+           * 第④道活性观测：hit_* 是“函数被调用”的次数，probe 是“判成整盘”的次数，
+           * deny 是“真拦下”的次数。dd 写个文件就能看出哪个挂点在实际承载流量。
+           */
+          static int af_sbiostat_get(char *buf, const struct kernel_param *kp)
+          {
+          	(void)kp;
+          	return scnprintf(buf, PAGE_SIZE,
+          			 "hit_sbio=%ld hit_noacct=%ld probe=%ld deny=%ld\n",
+          			 atomic_long_read(&hit_sbio),
+          			 atomic_long_read(&hit_sbio2),
+          			 atomic_long_read(&probe_sbio),
+          			 atomic_long_read(&deny_sbio));
+          }
+
+          static const struct kernel_param_ops af_sbiostat_ops = {
+          	.get = af_sbiostat_get,
+          };
+          module_param_cb(sbiostat, &af_sbiostat_ops, NULL, 0444);
 
           module_init(af_init);
           module_exit(af_exit);
