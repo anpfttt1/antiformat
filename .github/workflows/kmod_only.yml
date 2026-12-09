@@ -880,7 +880,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.29-enforce6");
+          MODULE_VERSION("3.30-enforce7");
 
           #define AF_MAX_GUARD 16
 
@@ -3614,8 +3614,10 @@ jobs:
           		return -EAGAIN;
           	}
 
+          	pr_info("antiformat: st[s1] enter layer=%d\n", layer);
           	if (!bs_ready) {
           		rc = bioset_init(&af_sb_bs, 4, 0, BIOSET_NEED_BVECS);
+          		pr_info("antiformat: st[s2] bioset_init rc=%d\n", rc);
           		if (rc) {
           			pr_err("antiformat: selftest bioset_init 失败 %d\n", rc);
           			return rc;
@@ -3637,12 +3639,14 @@ jobs:
           	fake_bdev.bd_partno = 0;
 
           	bio = bio_alloc_bioset(&fake_bdev, 1, REQ_OP_WRITE, GFP_KERNEL, &af_sb_bs);
+          	pr_info("antiformat: st[s3] bio=%px\n", bio);
           	if (!bio) {
           		pr_err("antiformat: selftest bio_alloc_bioset 失败\n");
           		return -ENOMEM;
           	}
 
           	page = alloc_page(GFP_KERNEL);
+          	pr_info("antiformat: st[s4] page=%px\n", page);
           	if (!page) {
           		bio_put(bio);
           		return -ENOMEM;
@@ -3669,7 +3673,13 @@ jobs:
           	else
           		submit_bio(bio);
 
-          	if (!wait_for_completion_timeout(&ctx.done, 10 * HZ)) {
+          	pr_info("antiformat: st[s5] submit returned\n");
+
+          	long wrc;
+
+          	wrc = wait_for_completion_timeout(&ctx.done, 10 * HZ);
+          	pr_info("antiformat: st[s6] wait=%ld\n", wrc);
+          	if (!wrc) {
           		pr_err("antiformat: selftest 10s 未收到 endio —— deny 分支可能漏了 bio_endio\n");
           		rc = -ETIMEDOUT;
           		goto out;
