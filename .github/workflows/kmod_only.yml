@@ -3509,10 +3509,10 @@ jobs:
           	long sb0, sd0;
           	int rc = 0;
 
-          	bdev = blkdev_get_no_open(MKDEV(8, 32));
-          	if (!bdev) {
-          		pr_err("antiformat: selftest 拿不到 sdc(8:32) 的 bdev\n");
-          		return -ENODEV;
+          	bdev = blkdev_get_by_dev(MKDEV(8, 32), BLK_OPEN_READ, NULL, NULL);
+          	if (IS_ERR(bdev)) {
+          		pr_err("antiformat: selftest 拿不到 sdc(8:32) 的 bdev (%ld)\n", PTR_ERR(bdev));
+          		return PTR_ERR(bdev);
           	}
 
           	bio = bio_alloc(bdev, 1, REQ_OP_WRITE, GFP_KERNEL);
@@ -3562,7 +3562,7 @@ jobs:
           		pr_info("antiformat: SELFTEST = HOOK-NOT-HIT\n");
 
           out_put:
-          	blkdev_put_no_open(bdev);
+          	blkdev_put(bdev, BLK_OPEN_READ);
           	return rc;
           }
 
