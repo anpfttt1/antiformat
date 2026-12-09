@@ -1578,7 +1578,7 @@ jobs:
           	if (!(mask & MAY_WRITE))
           		return 0;
 
-          	bdev = inode->i_bdev;
+          	bdev = I_BDEV(inode);
           	atomic_long_inc(&probe_inp);
           	pr_info_ratelimited("afprobe: inperm MAY_WRITE dev=%s partno=%u pid=%d comm=%s n=%ld\n",
           			    af_bdev_name(bdev),
