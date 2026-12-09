@@ -3473,7 +3473,7 @@ jobs:
            * 为什么必须写进内核里测：
            *   用户态无论怎么绕，写块设备节点都要先过 BBG 的 file_permission
            *   (baseband_guard)，而 BBG 的白名单只有 boot/init_boot/dtbo/vendor_boot/
-           *   userdata/cache/metadata/misc/vbmeta*/recovery 这 12 个分区，裸整盘
+           *   userdata/cache/metadata/misc/vbmeta_a/vbmeta_b/recovery 这 12 个分区，裸整盘
            *   sda/sdb/sdc 和 dm 设备一律 EPERM。实测写 dm-78(pl_b，底层 sdb 整盘)
            *   直接被 BBG 拦："deny write to protected partition dev=254:78"。
            *   BBG 完全没有 submit_bio / blkdev_write_iter 层的 hook，它根本看不见
