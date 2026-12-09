@@ -880,7 +880,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.33-enforce10");
+          MODULE_VERSION("3.34-clean");
 
           #define AF_MAX_GUARD 16
 
@@ -2014,10 +2014,6 @@ jobs:
           	if (!d)
           		d = f->f_inode->i_rdev;
           	cls = af_classify(d);
-          	pr_info_ratelimited("antiformat: bwrite probe dev=%u:%u irdev=%u:%u cls=%s pos=%lld\n",
-          			    MAJOR(d), MINOR(d), MAJOR(f->f_inode->i_rdev),
-          			    MINOR(f->f_inode->i_rdev), afv_name[cls],
-          			    (long long)iocb->ki_pos);
           	if (cls == AFV_ALLOW || cls == AFV_OTHER)
           		return 0;
 
