@@ -876,7 +876,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.22-enforce1b");
+          MODULE_VERSION("3.23-enforce1c");
 
           #define AF_MAX_GUARD 16
 
@@ -1666,7 +1666,14 @@ jobs:
           					    MAJOR(rdev), MINOR(rdev), afv_name[cls],
           					    current->pid, current->comm,
           					    atomic_long_read(&dry_deny));
-          			return 0;
+          			/*
+          			 * 必须 return 1。ARM64 kprobe 在 pre_handler 返回 0 时
+          			 * 会强行把 regs->pc 覆盖成单步指令地址、继续执行原指令，
+          			 * 此时 x0 已被我们改成 -EACCES，inode_permission 会把它当
+          			 * idmap 指针解引用，在 HAS_UNMAPPED_ID 里页错误 panic。
+          			 * 返回非 0 才表示"这次陷阱我已经处理完，别再单步"。
+          			 */
+          			return 1;
           		}
           		/* LR 不合法，跳不了，宁可放行也不能乱跳 */
           		pr_warn_ratelimited("afdry: inperm %u:%u deny_return failed, passed\n",
