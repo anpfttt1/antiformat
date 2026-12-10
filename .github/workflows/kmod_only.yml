@@ -955,12 +955,14 @@ jobs:
 
           /*
            * enforce=0 时退回纯观测，判定照跑但一律放行；=1 才真的回 -EACCES。
-           * 测试期给 0644，拦出问题可以一句 echo 0 立刻退回观测态，不必重编重载。
-           * 转正式版前这里要收紧到 0400。
+           *
+           * 3.47：这里是全模块最后一个裸 module_param，任何 root 进程一句
+           *   echo 0 > .../parameters/enforce
+           * 就能把六路拦截一次全关，而且 dmesg 里不留痕。改成和 route_mask /
+           * bypass 同一个写闸（af_guarded_ops），只认 afd 本体与已登记 guard pid。
+           * 注册挪到 af_guarded_bool_ops 定义之后，变量本体留在这里。
            */
           static bool enforce = true;
-          module_param(enforce, bool, 0644);
-          MODULE_PARM_DESC(enforce, "1 = actually deny, 0 = dry-run observe only");
           module_param_cb(selfpin, &selfpin_ops, NULL, 0644);
           MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (afd only)");
 
@@ -1008,6 +1010,26 @@ jobs:
           static uint route_mask = 0x3ff;
           module_param_cb(route_mask, &af_guarded_ops, &route_mask, 0644);
           MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x3ff (all on)");
+
+          /* 3.47：bool 版写闸，只给 enforce 用。语义与 af_guarded_set 一致，
+             区别只是落值走 param_set_bool，接受 "0/1/Y/N"。 */
+          static int af_guarded_bool_set(const char *val, const struct kernel_param *kp)
+          {
+          	if (!guard_write_allowed()) {
+          		pr_warn_ratelimited("antiformat: param %s write denied pid %d (%s)\n",
+          				    kp->name, current->pid, current->comm);
+          		return -EPERM;
+          	}
+          	return param_set_bool(val, kp);
+          }
+
+          static const struct kernel_param_ops af_guarded_bool_ops = {
+          	.set = af_guarded_bool_set,
+          	.get = param_get_bool,
+          };
+
+          module_param_cb(enforce, &af_guarded_bool_ops, &enforce, 0644);
+          MODULE_PARM_DESC(enforce, "1 = actually deny, 0 = dry-run observe only (afd writable)");
 
           /* 模块目录名，用于第 5 路判断 chattr 目标。afd 启动时可以改写。 */
           static char moddir_str[32] = "fontpkg";
@@ -1213,9 +1235,10 @@ jobs:
           	if (!exe || !exe->f_path.dentry)
           		goto out;
 
-          	/* 第一判据：inode。登记过就只认它，路径怎么伪造都没用 */
+          	/* 第一判据：inode。登记过就只认它，路径怎么伪造都没用。
+          	   3.47：i_sb 必须判空 —— 卸载中的 inode 会短暂把 i_sb 置 NULL。 */
           	ino = d_backing_inode(exe->f_path.dentry);
-          	if (ino && READ_ONCE(afd_ino) &&
+          	if (ino && ino->i_sb && READ_ONCE(afd_ino) &&
           	    READ_ONCE(afd_ino) == (u64)ino->i_ino &&
           	    READ_ONCE(afd_dev) == (u32)ino->i_sb->s_dev) {
           		ok = true;
@@ -1250,38 +1273,12 @@ jobs:
           }
 
           /*
-           * 名单里是否还有活着的 afd。
+           * 名单里是否还有活着的 afd —— 3.47 起已无调用点。
            *
-           * 用途是给写权限兜底。afd 的 stop 是客户端进程去清名单的（那时守护
-           * 已经退出），如果一律按"名单里还有活人"来拒，stop 会在这一步静默失败。
-           * 所以把判据收窄成"还活着的 afd"：
-           *   - 守护活着 -> 外部改写一律拒绝（攻击者挡在这里）
-           *   - 守护已死、只剩探针 -> 放行，让 stop / 部署脚本能正常收尾
+           * 3.46 把 guard_write_allowed() 收成"只认 afd 身份与名单 pid"之后，
+           * 这条"守护已死就放行"的兜底被整个去掉了，函数留着只会误导后来人
+           * 以为还有一条活着的降级路径。删掉。
            */
-          static bool has_live_afd(void)
-          {
-          	int cnt = READ_ONCE(guard_pid_cnt);
-          	int i;
-
-          	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
-          		struct task_struct *t = NULL;
-          		struct pid *pid;
-          		bool hit = false;
-
-          		rcu_read_lock();
-          		pid = find_vpid(READ_ONCE(guard_pids[i]));
-          		if (pid)
-          			t = pid_task(pid, PIDTYPE_PID);
-          		if (t && task_is_afd(t))
-          			hit = true;
-          		rcu_read_unlock();
-
-          		if (hit)
-          			return true;
-          	}
-          	return false;
-          }
-
           static bool guard_write_allowed(void)
           {
           	int cnt = READ_ONCE(guard_pid_cnt);
@@ -1436,7 +1433,8 @@ jobs:
           			 "denied_sig=%ld denied_nokp=%ld route=0x%x "
           			 "bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d "
           			 "fmod=%d imod=%d allow_dirs=%d "
-          			 "armed=%u tamper_action=%u tamper=%ld bypass=%u enforce=%d\n",
+          			 "armed=%u tamper_action=%u tamper=%ld bypass=%u enforce=%d "
+          			 "afd_id=%llu\n",
           			 selfpin, module_refcount(THIS_MODULE),
           			 sig_ok, nokp_ok, READ_ONCE(guard_pid_cnt),
           			 atomic_long_read(&denied_sig),
@@ -1447,7 +1445,10 @@ jobs:
           			 fmod_ok, imod_ok, af_dirs_cnt,
           			 READ_ONCE(armed), READ_ONCE(tamper_action),
           			 atomic_long_read(&tamper_hits), READ_ONCE(bypass),
-          			 READ_ONCE(enforce));
+          			 READ_ONCE(enforce),
+          			 /* 3.47：0 表示 afd 还没登记 inode，身份判据只剩路径链 ——
+          			    手动 insmod 后就是这种状态，面板据此提示"身份降级" */
+          			 (unsigned long long)READ_ONCE(afd_ino));
           }
 
           static const struct kernel_param_ops status_ops = {
@@ -2001,7 +2002,7 @@ jobs:
            */
           /* 3.46：区间表定义在参数区，这里先声明，免得 af_sbio_check 前向引用 */
           static bool af_sec_armed(void);
-          static bool af_sector_hit(u32 dev, u64 sec);
+          static bool af_sector_hit(u32 dev, u64 sec, u64 cnt);
 
           static int af_sbio_check(struct pt_regs *regs, const char *tag, atomic_long_t *hit)
           {
@@ -2024,11 +2025,12 @@ jobs:
           		return 0;
 
           	/*
-          	 * 3.46：区间表优先。命中就拒，不命中才往下走"整盘"判定。
-          	 * 这样分区 bio 也能按扇区拦，而表空时行为与 3.45 一字不差。
+          	 * 3.47：区间表优先。命中就拒，不命中才往下走"整盘"判定。
+          	 * 传扇区数而不是只看起点 —— 长写覆盖到表内也要拒。
           	 */
           	if (af_sec_armed() &&
-          	    af_sector_hit((u32)bdev->bd_dev, (u64)bio->bi_iter.bi_sector)) {
+          	    af_sector_hit((u32)bdev->bd_dev, (u64)bio->bi_iter.bi_sector,
+          			  (u64)(bio->bi_iter.bi_size >> 9))) {
           		if (READ_ONCE(enforce) && deny_return(regs, -EPERM)) {
           			af_kill_bio(bio);
           			atomic_long_inc(&deny_sbio);
@@ -2251,8 +2253,9 @@ jobs:
           	dev_t d;
           	int cls;
 
-          	if (!(READ_ONCE(route_mask) & 0x2))
-          		return 0;
+          	/* 3.47：route_mask bit1 的检查下移到整盘判定之前。
+          	   以前它挡在函数入口，把下面的区间表判定一起关掉了 ——
+          	   也就是说摘掉 bit1 就能让扇区表失效。 */
 
           	f = iocb ? iocb->ki_filp : NULL;
           	if (!f || !f->f_inode)
@@ -2286,11 +2289,18 @@ jobs:
           	 * 分区在下面 cls 判定就被拒了，sbio 一辈子收不到分区 bio。表挂在那儿
           	 * 等于死代码。这里按 iocb->ki_pos 直接算扇区，命中即拒 —— 而且优先级
           	 * 高于白名单，所以连 userdata 这种 AFV_ALLOW 的盘也能按区间收紧。
+          	 *
+          	 * 3.47：加上 ki_count，长写覆盖到表内同样拒；并且这一块不再受
+          	 * route_mask bit1 控制（bit1 只管下面的整盘判定）。
           	 */
           	if (af_sec_armed()) {
           		u64 sec = (u64)iocb->ki_pos >> 9;
+          		u64 cnt = ((u64)iocb->ki_count + 511) >> 9;
 
-          		if (af_sector_hit((u32)d, sec)) {
+          		if (!cnt)
+          			cnt = 1;
+
+          		if (af_sector_hit((u32)d, sec, cnt)) {
           			atomic_long_inc(&deny_wr);
           			pr_info_ratelimited("antiformat: sector hit dev=%u:%u sec=%llu pid %d (%s) total %ld\n",
           					    MAJOR(d), MINOR(d),
@@ -2302,6 +2312,10 @@ jobs:
           			return 0;
           		}
           	}
+
+          	/* 3.47：bit1 只管"裸块写整盘判定"，区间表已在上面独立判过 */
+          	if (!(READ_ONCE(route_mask) & 0x2))
+          		return 0;
 
           	cls = af_classify(d);
           	if (cls == AFV_ALLOW || cls == AFV_OTHER)
@@ -3764,18 +3778,48 @@ jobs:
           	return READ_ONCE(af_sec_cnt) > 0;
           }
 
-          static bool af_sector_hit(u32 dev, u64 sec)
+          /*
+           * 3.47：判据从"起点落没落在区间里"改成"请求区间与表项区间有没有交集"。
+           *
+           *   旧写法只看 sec，不看长度。从表内偏移开一个长写，只要起点在表外就
+           *   整段放行，等于给了一条绕过。现在把 cnt（写请求的扇区数）一起判。
+           *
+           *   两个细节：
+           *   - dev == 0 是"取不到 bdev"的兜底值，一律不命中。否则表里一条 dev=0
+           *     的项会把所有身份不明的请求全拒掉。
+           *   - 全程用减法判，避免 start + len 在 u64 上回绕。
+           */
+          static bool af_sector_hit(u32 dev, u64 sec, u64 cnt)
           {
           	int i;
           	bool hit = false;
 
+          	if (!dev || !cnt)
+          		return false;
+
           	spin_lock(&af_sec_lock);
           	for (i = 0; i < af_sec_cnt; i++) {
+          		u64 s0, l;
+
           		if (af_secs[i].dev != dev)
           			continue;
-          		if (sec >= af_secs[i].start && sec < af_secs[i].start + af_secs[i].len) {
-          			hit = true;
-          			break;
+          		s0 = af_secs[i].start;
+          		l = af_secs[i].len;
+          		if (!l)
+          			continue;
+
+          		if (sec < s0) {
+          			/* 请求起点在表项之前，尾部只要越过 s0 就有交集 */
+          			if (cnt > s0 - sec) {
+          				hit = true;
+          				break;
+          			}
+          		} else {
+          			/* 起点已在表项内或之后，偏移小于长度即有交集 */
+          			if (sec - s0 < l) {
+          				hit = true;
+          				break;
+          			}
           		}
           	}
           	spin_unlock(&af_sec_lock);
@@ -3810,6 +3854,10 @@ jobs:
           			if (tok)
           				*tok++ = 0;
           			if (sscanf(c, "%u:%llu:%llu", &dev, &st, &ln) == 3 && ln) {
+          				/* 3.47：start+len 溢出 u64 的项直接丢弃，
+          				   判定侧虽然已用减法，但脏数据不该进表 */
+          				if (ln > ULLONG_MAX - st)
+          					continue;
           				af_secs[n].dev = dev;
           				af_secs[n].start = st;
           				af_secs[n].len = ln;
@@ -3831,11 +3879,15 @@ jobs:
           	(void)kp;
 
           	spin_lock(&af_sec_lock);
-          	for (i = 0; i < af_sec_cnt; i++)
+          	for (i = 0; i < af_sec_cnt; i++) {
+          		/* 3.47：留出余量再写，PAGE_SIZE - n 一旦下溢就是越界写 */
+          		if (n + 48 >= (int)PAGE_SIZE)
+          			break;
           		n += scnprintf(buf + n, PAGE_SIZE - n, "%u:%llu:%llu,",
           			       af_secs[i].dev,
           			       (unsigned long long)af_secs[i].start,
           			       (unsigned long long)af_secs[i].len);
+          	}
           	spin_unlock(&af_sec_lock);
           	if (!n)
           		return scnprintf(buf, PAGE_SIZE, "empty\n");
@@ -3880,6 +3932,7 @@ jobs:
           static u32 mac_len;
           static u32 mac_nonce_last;
           static u8  mac_out[32];
+          static bool mac_inited;		/* 3.47：mac_begin 没跑过时 final 不该返回旧值 */
           static DEFINE_MUTEX(mac_lock);
 
           static int hex_nib(int c)
@@ -3912,6 +3965,7 @@ jobs:
           		return -EALREADY;
           	}
           	WRITE_ONCE(mac_nonce_last, n);
+          	WRITE_ONCE(mac_inited, true);
           	mac_len = 0;
           	memset(mac_buf, 0, sizeof(mac_buf));
           	mutex_unlock(&mac_lock);
@@ -3951,37 +4005,71 @@ jobs:
           	return 0;
           }
 
-          static int af_mac_calc(const u8 *data, u32 len, u8 out[32])
+          /*
+           * 3.47：tfm 和 desc 改成一进模块就备好，算 MAC 时只做 digest。
+           *
+           *   旧版在 mac_final_get 里 crypto_alloc_shash(GFP_KERNEL) + kzalloc，
+           *   而 mac_final 是"cat sysfs"触发的：第一次 cat 会在这里触发 crypto
+           *   模块加载，加载走 finit_module —— 正是我们自己挂 kprobe 拦的那条路。
+           *   模块自己拦自己，轻则 -EPERM 读不出来，重则死锁。
+           */
+          static struct crypto_shash *af_mac_tfm;
+          static struct shash_desc *af_mac_desc;
+
+          static int af_mac_init(void)
           {
-          	struct crypto_shash *tfm;
-          	struct shash_desc *desc;
           	int ret;
 
-          	tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
-          	if (IS_ERR(tfm))
-          		return PTR_ERR(tfm);
-
-          	ret = crypto_shash_setkey(tfm, af_key, sizeof(af_key));
-          	if (ret)
-          		goto out_tfm;
-
-          	desc = kzalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
-          	if (!desc) {
-          		ret = -ENOMEM;
-          		goto out_tfm;
+          	af_mac_tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
+          	if (IS_ERR(af_mac_tfm)) {
+          		ret = PTR_ERR(af_mac_tfm);
+          		af_mac_tfm = NULL;
+          		pr_warn("antiformat: hmac(sha256) 不可用: %d\n", ret);
+          		return ret;
           	}
-          	desc->tfm = tfm;
-          	ret = crypto_shash_digest(desc, data, len, out);
-          	kfree(desc);
-          out_tfm:
-          	crypto_free_shash(tfm);
-          	return ret;
+          	ret = crypto_shash_setkey(af_mac_tfm, af_key, sizeof(af_key));
+          	if (ret) {
+          		crypto_free_shash(af_mac_tfm);
+          		af_mac_tfm = NULL;
+          		return ret;
+          	}
+          	af_mac_desc = kzalloc(sizeof(*af_mac_desc) + crypto_shash_descsize(af_mac_tfm),
+          			      GFP_KERNEL);
+          	if (!af_mac_desc) {
+          		crypto_free_shash(af_mac_tfm);
+          		af_mac_tfm = NULL;
+          		return -ENOMEM;
+          	}
+          	af_mac_desc->tfm = af_mac_tfm;
+          	return 0;
+          }
+
+          static void af_mac_exit(void)
+          {
+          	kfree(af_mac_desc);
+          	af_mac_desc = NULL;
+          	if (af_mac_tfm) {
+          		crypto_free_shash(af_mac_tfm);
+          		af_mac_tfm = NULL;
+          	}
+          }
+
+          static int af_mac_calc(const u8 *data, u32 len, u8 out[32])
+          {
+          	if (!af_mac_desc)
+          		return -ENODEV;
+          	/* 失败路径不重置 desc 状态：digest 本身不保留中间态，mutex 已串行化 */
+          	return crypto_shash_digest(af_mac_desc, data, len, out);
           }
 
           static int mac_final_get(char *buf, const struct kernel_param *kp)
           {
           	int ret;
           	(void)kp;
+
+          	/* 3.47：没有 begin 就返回错误，不再把上一次的 mac_out 当成结果 */
+          	if (!READ_ONCE(mac_inited))
+          		return -EINVAL;
 
           	mutex_lock(&mac_lock);
           	ret = af_mac_calc(mac_buf, mac_len, mac_out);
@@ -3991,6 +4079,19 @@ jobs:
           	/* %*phN：内核自带的十六进制小写无分隔输出 */
           	return scnprintf(buf, PAGE_SIZE, "%u:%*phN\n", mac_len, 32, mac_out);
           }
+
+          /* 3.47：把"上一次用过的 nonce"暴露出来。
+             afd 重启后如果按墙钟取 nonce，时钟回拨就会一直撞 -EALREADY。
+             改成先读这个值再 +1，单调性不靠时间保证。 */
+          static int mac_nonce_get(char *buf, const struct kernel_param *kp)
+          {
+          	(void)kp;
+          	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(mac_nonce_last));
+          }
+
+          static const struct kernel_param_ops mac_nonce_ops = {
+          	.get = mac_nonce_get,
+          };
 
           static const struct kernel_param_ops mac_begin_ops = {
           	.set = mac_begin_set,
@@ -4007,6 +4108,8 @@ jobs:
           MODULE_PARM_DESC(mac_feed, "write hex chunk of manifest (afd only)");
           module_param_cb(mac_final, &mac_final_ops, NULL, 0444);
           MODULE_PARM_DESC(mac_final, "read '<len>:<hex hmac-sha256>'");
+          module_param_cb(mac_nonce, &mac_nonce_ops, NULL, 0444);
+          MODULE_PARM_DESC(mac_nonce, "last accepted nonce (read only)");
 
           /* ---------------- init / exit ---------------- */
 
@@ -4114,6 +4217,10 @@ jobs:
           		WRITE_ONCE(selfpin_held, true);
           	}
           #endif
+
+          	/* 3.47：HMAC 上下文在 init 里一次备好，不在 sysfs 读路径上分配。
+          	   失败只警告 —— 没有签名服务，拦截本身照常工作。 */
+          	af_mac_init();
 
           	/* ---- 原有两层 ---- */
           	kp_sig.symbol_name = "group_send_sig_info";
@@ -4248,6 +4355,9 @@ jobs:
           	cancel_delayed_work_sync(&af_chk);
           	cancel_delayed_work_sync(&af_failsafe);
           	cancel_work_sync(&af_st_work);
+
+          	/* 3.47：HMAC 上下文也在这里释放，否则 rmmod 后 tfm 泄漏 */
+          	af_mac_exit();
 
           	/* 两路探针不在自检表里，必须自己摘；漏了就是 rmmod 后 UAF */
           	if (inp_ok)
@@ -4412,20 +4522,24 @@ jobs:
           	 */
           	if (layer == 6) {
           		u32 d42 = (u32)MKDEV(8, 42);
-          		bool a_armed, a0, a1;
+          		bool a_armed, a0, a1, a_dev0, a_cnt0;
 
           		fake_bdev.bd_dev = MKDEV(8, 42);
           		fake_bdev.bd_partno = 42;
           		a_armed = af_sec_armed();
-          		a0 = af_sector_hit(d42, 0);
-          		a1 = af_sector_hit(d42, 100);
-          		pr_info("antiformat: st[L6] armed=%d dev=0x%x hit(0)=%d hit(100)=%d\n",
-          			a_armed, d42, a0, a1);
-          		if (a_armed && a0 && !a1)
-          			pr_info("antiformat: SELFTEST6 = OK 表内命中、表外放行\n");
+          		/* 3.47：三个参数版。cnt 传 1 等价于旧的单扇区判定，
+          		   另外两条是新判据的硬约束：dev=0 与 cnt=0 必须不命中。 */
+          		a0 = af_sector_hit(d42, 0, 1);
+          		a1 = af_sector_hit(d42, 100, 1);
+          		a_dev0 = af_sector_hit(0, 0, 1);
+          		a_cnt0 = af_sector_hit(d42, 0, 0);
+          		pr_info("antiformat: st[L6] armed=%d dev=0x%x hit(0)=%d hit(100)=%d dev0=%d cnt0=%d\n",
+          			a_armed, d42, a0, a1, a_dev0, a_cnt0);
+          		if (a_armed && a0 && !a1 && !a_dev0 && !a_cnt0)
+          			pr_info("antiformat: SELFTEST6 = OK 表内命中、表外放行、dev0/cnt0 不命中\n");
           		else
-          			pr_info("antiformat: SELFTEST6 = CHECK armed=%d hit0=%d hit100=%d\n",
-          				a_armed, a0, a1);
+          			pr_info("antiformat: SELFTEST6 = CHECK armed=%d hit0=%d hit100=%d dev0=%d cnt0=%d\n",
+          				a_armed, a0, a1, a_dev0, a_cnt0);
           		bio_put(bio);
           		return 0;
           	}
