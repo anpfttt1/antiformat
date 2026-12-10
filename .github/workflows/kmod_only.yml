@@ -1999,6 +1999,10 @@ jobs:
            * submit_bio_noacct，submit_bio 只是外面一层壳。恶意 ko 构造完 bio 后
            * 调哪个都有可能，所以两层都要挂，判定逻辑一模一样。
            */
+          /* 3.46：区间表定义在参数区，这里先声明，免得 af_sbio_check 前向引用 */
+          static bool af_sec_armed(void);
+          static bool af_sector_hit(u32 dev, u64 sec);
+
           static int af_sbio_check(struct pt_regs *regs, const char *tag, atomic_long_t *hit)
           {
           	struct bio *bio = (struct bio *)regs->regs[0];
