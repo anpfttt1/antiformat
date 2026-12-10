@@ -881,7 +881,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.39");
+          MODULE_VERSION("3.41");
 
           #define AF_MAX_GUARD 16
 
@@ -1044,6 +1044,39 @@ jobs:
           static bool bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok;
           static bool unl_ok, rmd_ok, rna_ok;
           static bool fmod_ok, imod_ok, dbgw_ok;
+
+          /* ---- v3.41 事件环 + PC 改写总开关 ----
+           * 内核侧保留最近 16 条拦截事件，afd 读 events 参数取走给面板用。
+           * 环形数组：写侧只覆盖自己那一格，读侧容忍撕裂，不加锁。
+           */
+          #define AF_EVR 16
+          struct af_evr {
+          	unsigned long ts;
+          	short pid;
+          	char comm[16];
+          };
+          static struct af_evr af_evr[AF_EVR];
+          static atomic_t af_evr_n = ATOMIC_INIT(0);
+
+          /* patch_pc=0：全部钩子退回“观测但不动 PC”。真机发现某一路被 ftrace 优化、
+           * 改写 pc 无效时用它止损，不用卸模块。 */
+          static bool patch_pc = true;
+          module_param(patch_pc, bool, 0644);
+          MODULE_PARM_DESC(patch_pc, "1=allow pc rewrite in deny_return (default), 0=observe only");
+
+          static void af_ev_note(void)
+          {
+          	int i = atomic_inc_return(&af_evr_n) - 1;
+          	struct af_evr *e = &af_evr[i & (AF_EVR - 1)];
+
+          	e->ts = ktime_get_real_seconds();
+          	e->pid = current->pid;
+          	strscpy(e->comm, current->comm, sizeof(e->comm));
+          }
+
+          /* delete_module 拦截（v3.41）：句柄提前声明，routes 参数要读 del_ok */
+          static struct kprobe kp_del;
+          static bool del_ok;
           static int af_dirs_cnt;
 
           /* ---------------- guard_pids 参数 ---------------- */
@@ -1333,7 +1366,7 @@ jobs:
           {
           	return scnprintf(buf, PAGE_SIZE,
           			 "ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld rm=%ld rn=%ld md=%ld kd=%ld "
-          			 "drydeny=%ld dryallow=%ld inp=%ld sbio=%ld sbd=%ld bwrd=%ld failsafe=%ld\n",
+          			 "drydeny=%ld dryallow=%ld inp=%ld sbio=%ld sbd=%ld bwrd=%ld failsafe=%ld pv=%d ev=%d\n",
           			 atomic_long_read(&deny_ro),
           			 atomic_long_read(&deny_wr),
           			 atomic_long_read(&deny_wipe),
@@ -1350,7 +1383,8 @@ jobs:
           			 atomic_long_read(&probe_sbio),
           			 atomic_long_read(&deny_sbio),
           			 atomic_long_read(&probe_bwr),
-          			 atomic_long_read(&failsafe_hits));
+          			 atomic_long_read(&failsafe_hits),
+          			 READ_ONCE(patch_pc), atomic_read(&af_evr_n));
           }
 
           static const struct kernel_param_ops stats_ops = {
@@ -1358,6 +1392,52 @@ jobs:
           };
           module_param_cb(stats, &stats_ops, NULL, 0444);
           MODULE_PARM_DESC(stats, "per-route deny counters (read only)");
+
+          static int events_get(char *buf, const struct kernel_param *kp)
+          {
+          	int total = atomic_read(&af_evr_n);
+          	int n = total > AF_EVR ? AF_EVR : total;
+          	int i, len = 0;
+
+          	(void)kp;
+          	len += scnprintf(buf + len, PAGE_SIZE - len, "total=%d\n", total);
+          	for (i = 0; i < n; i++) {
+          		int k = (total - 1 - i) & (AF_EVR - 1);
+          		struct af_evr *e = &af_evr[k];
+
+          		len += scnprintf(buf + len, PAGE_SIZE - len, "%lu %d %s\n",
+          				 e->ts, e->pid, e->comm);
+          	}
+          	return len;
+          }
+
+          static const struct kernel_param_ops events_ops = {
+          	.get = events_get,
+          };
+          module_param_cb(events, &events_ops, NULL, 0444);
+          MODULE_PARM_DESC(events, "last 16 deny events (read only)");
+
+          static int routes_get(char *buf, const struct kernel_param *kp)
+          {
+          	(void)kp;
+          	return scnprintf(buf, PAGE_SIZE,
+          			 "mask=0x%x "
+          			 "0=BLKROSET:blkdev_ioctl:%d 1=WRITE:blkdev_write_iter:%d "
+          			 "2=WIPE:blkdev_ioctl:%d 3=BPF:__sys_bpf:%d "
+          			 "4=SETFLAGS:do_vfs_ioctl:%d 5=FALLOCATE:blkdev_fallocate:%d "
+          			 "6=UNLINK:do_unlinkat:%d 7=RENAME:do_renameat2:%d "
+          			 "8=FINIT:__arm64_sys_finit_module:%d 9=INIT:__arm64_sys_init_module:%d "
+          			 "delmod=%d\n",
+          			 READ_ONCE(route_mask),
+          			 bio_ok, bwr_ok, bio_ok, bpf_ok, sfl_ok, bfa_ok,
+          			 unl_ok, rna_ok, fmod_ok, imod_ok, del_ok);
+          }
+
+          static const struct kernel_param_ops routes_ops = {
+          	.get = routes_get,
+          };
+          module_param_cb(routes, &routes_ops, NULL, 0444);
+          MODULE_PARM_DESC(routes, "route bit to hook mapping (read only)");
 
           static int af_guarded(int nr, const struct task_struct *t)
           {
@@ -1463,11 +1543,14 @@ jobs:
           {
           	unsigned long lr = regs->regs[30];
 
+          	if (!READ_ONCE(patch_pc))
+          		return false;
           	if ((lr >> 48) != 0xffffUL || (lr & 0x3))
           		return false;
 
           	regs->regs[0] = (unsigned long)ret;
           	regs->pc = lr;
+          	af_ev_note();
           	return true;
           }
 
@@ -1575,6 +1658,32 @@ jobs:
           	"write_enabled_file_bool",
           };
           static const char *nokp_active;
+
+          /* v3.41：delete_module 显式拦截。
+           * __arm64_sys_delete_module 挂不上 kprobe（3.2 已验证），改挂 __se_sys_ / __do_sys_。
+           * 只拦自己：模块名不是 af_guard_kmod 一律放行；selfpin=0 也放行（保证永远可卸）。 */
+          static int pre_delmod(struct kprobe *p, struct pt_regs *regs)
+          {
+          	char name[64];
+          	unsigned long up = regs->regs[0];
+
+          	(void)p;
+          	if (!READ_ONCE(selfpin))
+          		return 0;
+          	if (up >= 0xffff000000000000UL)
+          		return 0;
+          	if (strncpy_from_user(name, (const char __user *)up, sizeof(name) - 1) <= 0)
+          		return 0;
+          	name[sizeof(name) - 1] = 0;
+          	if (strncmp(name, "af_guard_kmod", 13))
+          		return 0;
+          	if (!deny_return(regs, -EBUSY))
+          		return 0;
+          	atomic_long_inc(&deny_kd);
+          	pr_warn_ratelimited("antiformat: delete_module(%s) denied pid %d\n",
+          			    name, current->pid);
+          	return 1;
+          }
 
           static int nokp_pre(struct kprobe *p, struct pt_regs *regs)
           {
@@ -2718,6 +2827,19 @@ jobs:
           		return true;
           	if (task_is_afd(current))
           		return true;
+          	/* service.sh / restore_all 由 afd 拉起时是 afd 的子进程；
+          	 * 不放行的话脚本层自愈每轮都被 -EPERM，备份永远刷不进去 */
+          	{
+          		struct task_struct *pp;
+
+          		rcu_read_lock();
+          		pp = rcu_dereference(current->real_parent);
+          		if (pp && task_is_afd(pp)) {
+          			rcu_read_unlock();
+          			return true;
+          		}
+          		rcu_read_unlock();
+          	}
           	if (!path_hits_moddir(p1) && !path_hits_moddir(p2) &&
           	    !path_hits_af(p1) && !path_hits_af(p2))
           		return true;
@@ -3329,7 +3451,7 @@ jobs:
            *   failsafe_secs=0 表示关闭，手动 insmod 调试时用默认值即可不受影响；
            *   只有 service.sh 那条开机路径会显式传 90。
            */
-          static uint failsafe_secs = 120;
+          static uint failsafe_secs = 45;
           module_param(failsafe_secs, uint, 0644);
           MODULE_PARM_DESC(failsafe_secs, "auto-disarm enforce if afd heartbeat stops for N sec; 0 = off");
 
@@ -3628,6 +3750,29 @@ jobs:
           	(void)pre_sbio;
           	af_hook("submit_bio_noacct", &kp_sbio2, pre_sbio2, "noacct", &sbio2_ok);
 
+          	/* delete_module：6.6 是 __se_sys_delete_module，老内核是 __do_sys_ */
+          	{
+          		static const char * const del_cands[] = {
+          			"__se_sys_delete_module",
+          			"__do_sys_delete_module",
+          		};
+          		unsigned i;
+
+          		for (i = 0; i < ARRAY_SIZE(del_cands); i++) {
+          			memset(&kp_del, 0, sizeof(kp_del));
+          			kp_del.symbol_name = del_cands[i];
+          			kp_del.pre_handler = pre_delmod;
+          			if (!register_kprobe(&kp_del)) {
+          				del_ok = true;
+          				pr_info("antiformat: delete_module hooked at %s\n",
+          					del_cands[i]);
+          				break;
+          			}
+          		}
+          		if (!del_ok)
+          			pr_warn("antiformat: delete_module hook unavailable\n");
+          	}
+
           	/* ---- 第 11 路：debugfs kprobes/enabled 写入闸 ---- */
           	af_hook("full_proxy_write", &kp_dbgw, pre_dbgw, "kprobes-en", &dbgw_ok);
 
@@ -3671,6 +3816,10 @@ jobs:
           		unregister_kprobe(&kp_sbio);
           	if (sbio2_ok)
           		unregister_kprobe(&kp_sbio2);
+          	if (del_ok) {
+          		unregister_kprobe(&kp_del);
+          		del_ok = false;
+          	}
 
           	/* debugfs 闸先摘，摘完再动其余探针 */
           	if (dbgw_ok)
