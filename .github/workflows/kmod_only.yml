@@ -881,7 +881,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.37");
+          MODULE_VERSION("3.37b");
 
           #define AF_MAX_GUARD 16
 
@@ -1707,7 +1707,7 @@ jobs:
 
           	atomic_long_inc(&dry_deny);
 
-          	if (READ_ONCE(enforce)) {
+          	if (0 && READ_ONCE(enforce)) {
           		if (deny_return(regs, -EACCES)) {
           			pr_info_ratelimited("afdry: inperm %u:%u cls=%s pid=%d comm=%s BLOCKED n=%ld\n",
           					    MAJOR(rdev), MINOR(rdev), afv_name[cls],
