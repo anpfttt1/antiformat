@@ -881,7 +881,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.38");
+          MODULE_VERSION("3.39");
 
           #define AF_MAX_GUARD 16
 
@@ -1594,8 +1594,9 @@ jobs:
            * override_function_with_return() 改 PC 后如果 CFI 把控制流送回入口，
            * 就会每秒反复进 handler。六路防护的频率远高于信号那条，所以单独计量。
            *
-           * 超过阈值时直接 return 0（完全放行），让内核正常执行原始函数，
-           * 循环立刻被打破。宁可这一秒不拦，也不能把整机拖死。
+           * 3.39: only counts, never decides to pass through. The old version returned
+           * 0 (= allow) once 200 denies happened within a second, so 200 failed opens
+           * bought a one-second window to write any raw partition. Now always false.
            */
           static atomic_t deny_hits = ATOMIC_INIT(0);
           static unsigned long deny_ts;
@@ -1606,7 +1607,8 @@ jobs:
           		WRITE_ONCE(deny_ts, jiffies);
           		atomic_set(&deny_hits, 0);
           	}
-          	return atomic_inc_return(&deny_hits) > 200;
+          	atomic_inc(&deny_hits);
+          	return false;   /* never pass through: log flood beats a write window */
           }
 
           /* ===================== v3.20-probe：纯观测 =====================
