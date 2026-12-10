@@ -2278,6 +2278,31 @@ jobs:
           	}
           	if (!d)
           		d = f->f_inode->i_rdev;
+
+          	/*
+          	 * 3.46：区间表在写路径上的落点。
+          	 *
+          	 * 原来只接在 af_sbio_check 里，但那条路走不通：真实写盘先过本函数，
+          	 * 分区在下面 cls 判定就被拒了，sbio 一辈子收不到分区 bio。表挂在那儿
+          	 * 等于死代码。这里按 iocb->ki_pos 直接算扇区，命中即拒 —— 而且优先级
+          	 * 高于白名单，所以连 userdata 这种 AFV_ALLOW 的盘也能按区间收紧。
+          	 */
+          	if (af_sec_armed()) {
+          		u64 sec = (u64)iocb->ki_pos >> 9;
+
+          		if (af_sector_hit((u32)d, sec)) {
+          			atomic_long_inc(&deny_wr);
+          			pr_info_ratelimited("antiformat: sector hit dev=%u:%u sec=%llu pid %d (%s) total %ld\n",
+          					    MAJOR(d), MINOR(d),
+          					    (unsigned long long)sec,
+          					    current->pid, current->comm,
+          					    atomic_long_read(&deny_wr));
+          			if (READ_ONCE(enforce) && deny_return(regs, -EPERM))
+          				return 1;
+          			return 0;
+          		}
+          	}
+
           	cls = af_classify(d);
           	if (cls == AFV_ALLOW || cls == AFV_OTHER)
           		return 0;
