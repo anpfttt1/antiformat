@@ -884,7 +884,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.46");
+          MODULE_VERSION("3.47c");
 
           #define AF_MAX_GUARD 16
 
