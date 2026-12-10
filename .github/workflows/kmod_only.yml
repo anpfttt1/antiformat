@@ -881,7 +881,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.44");
+          MODULE_VERSION("3.45");
 
           #define AF_MAX_GUARD 16
 
@@ -896,6 +896,13 @@ jobs:
            * 只有 afd（guard_write_allowed）能把它置 0，走完一次卸载；重启后自动回到 1。
            */
           static bool selfpin = true;
+          /*
+           * 3.45：refcnt 以前只加不减，后果是这批 ko 一旦装上就再也换不了——
+           * af_init 里 try_module_get 顶到 1，selfpin_set(0) 只改标志不还引用，
+           * rmmod 永远 -EAGAIN，升级必须重启（实测 armed=0 + selfpin=0 都卸不掉）。
+           * 现在把「持有」单独记一位，写 0 时还回去，写 1 时重新拿，一次一还。
+           */
+          static bool selfpin_held;
 
           static int selfpin_set(const char *val, const struct kernel_param *kp)
           {
@@ -911,6 +918,16 @@ jobs:
           		return -EPERM;
           	}
           	WRITE_ONCE(selfpin, v ? true : false);
+          	if (!v && READ_ONCE(selfpin_held)) {
+          		WRITE_ONCE(selfpin_held, false);
+          		module_put(THIS_MODULE);
+          		pr_info("antiformat: selfpin released, can unload now\n");
+          	} else if (v && !READ_ONCE(selfpin_held)) {
+          		if (try_module_get(THIS_MODULE)) {
+          			WRITE_ONCE(selfpin_held, true);
+          			pr_info("antiformat: selfpin re-acquired\n");
+          		}
+          	}
           	pr_info("antiformat: selfpin=%d\n", v ? 1 : 0);
           	return 0;
           }
@@ -3693,6 +3710,7 @@ jobs:
           			pr_err("antiformat: try_module_get failed\n");
           			return -EINVAL;
           		}
+          		WRITE_ONCE(selfpin_held, true);
           	}
 
           	/* ---- 原有两层 ---- */
