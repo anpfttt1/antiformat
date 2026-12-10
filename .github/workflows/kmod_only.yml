@@ -866,6 +866,7 @@ jobs:
           #include <linux/mm.h>
           #include <linux/irq_work.h>
           #include <linux/mutex.h>
+          #include <linux/uio.h>
           #include <crypto/hash.h>
 
           /*
@@ -2294,8 +2295,15 @@ jobs:
           	 * route_mask bit1 控制（bit1 只管下面的整盘判定）。
           	 */
           	if (af_sec_armed()) {
+          		/*
+          		 * 3.47b：kiocb 里没有 ki_count（6.6 的 struct kiocb 只有
+          		 * ki_filp/ki_pos/ki_complete/private/ki_flags/ki_ioprio/ki_waitq），
+          		 * 长度只能从第二个参数 from（struct iov_iter *）拿，入口 x1 就是它。
+          		 * 取不到就按 1 扇区保守判，宁紧勿松。
+          		 */
+          		struct iov_iter *from = (struct iov_iter *)regs->regs[1];
           		u64 sec = (u64)iocb->ki_pos >> 9;
-          		u64 cnt = ((u64)iocb->ki_count + 511) >> 9;
+          		u64 cnt = from ? ((u64)iov_iter_count(from) + 511) >> 9 : 1;
 
           		if (!cnt)
           			cnt = 1;
