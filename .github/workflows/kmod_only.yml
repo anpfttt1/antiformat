@@ -880,7 +880,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.35");
+          MODULE_VERSION("3.36");
 
           #define AF_MAX_GUARD 16
 
@@ -2695,6 +2695,25 @@ jobs:
           }
 
           /*
+           * 控制标记文件（只看 basename）必须永远可删、可改名：
+           *   disable —— KSU 禁用 / 音量键 safemode
+           *   remove  —— KSU 卸载标记
+           *   update  —— KSU 升级标记
+           * 拦掉它们，模块就再也禁用/卸载不掉，这是不可接受的产品缺陷。
+           * 注意：只放行这三个名字本身，不放行目录、不放行其它文件。
+           */
+          static bool af_ctl_marker(const char *path)
+          {
+          	const char *b;
+
+          	if (!path)
+          		return false;
+          	b = strrchr(path, '/');
+          	b = b ? b + 1 : path;
+          	return !strcmp(b, "disable") || !strcmp(b, "remove") || !strcmp(b, "update");
+          }
+
+          /*
            * do_unlinkat(int dfd, struct filename *name)
            * do_rmdir  (int dfd, struct filename *name)
            *   x0 = dfd, x1 = struct filename *
@@ -2721,6 +2740,8 @@ jobs:
           	}
 
           	if (moddir_op_allowed(path, NULL))
+          		return 0;
+          	if (af_ctl_marker(path))
           		return 0;
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, unlink pass-through\n");
@@ -2771,6 +2792,8 @@ jobs:
           	}
 
           	if (moddir_op_allowed(oldp, newp))
+          		return 0;
+          	if (af_ctl_marker(oldp) || af_ctl_marker(newp))
           		return 0;
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, rename pass-through\n");
