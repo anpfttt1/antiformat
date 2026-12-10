@@ -881,7 +881,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.43");
+          MODULE_VERSION("3.44");
 
           #define AF_MAX_GUARD 16
 
@@ -2836,6 +2836,14 @@ jobs:
           static bool moddir_op_allowed(const char *p1, const char *p2)
           {
           	if (READ_ONCE(bypass))
+          		return true;
+          	/*
+          	 * 3.44：permit 窗口必须对这一路也生效。
+          	 * 之前只有 block/setflags 认 af_permit()，unlink/rename 不认，
+          	 * 结果 afd 自己开了窗也删不掉模块目录里的残骸（matrix 每次留 .mx_attr），
+          	 * uninstall/update 拆目录时同样会卡。
+          	 */
+          	if (af_permit())
           		return true;
           	if (task_is_afd(current))
           		return true;
