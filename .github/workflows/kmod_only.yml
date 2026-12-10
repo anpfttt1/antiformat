@@ -884,7 +884,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.47c");
+          MODULE_VERSION("3.47d");
 
           #define AF_MAX_GUARD 16
 
@@ -1008,9 +1008,9 @@ jobs:
           	.get = param_get_uint,
           };
 
-          static uint route_mask = 0x3ff;
+          static uint route_mask = 0x7ff;
           module_param_cb(route_mask, &af_guarded_ops, &route_mask, 0644);
-          MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x3ff (all on)");
+          MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x7ff (all on)");
 
           /* 3.47：bool 版写闸，只给 enforce 用。语义与 af_guarded_set 一致，
              区别只是落值走 param_set_bool，接受 "0/1/Y/N"。 */
@@ -1077,6 +1077,7 @@ jobs:
           static atomic_long_t deny_md    = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_kd    = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_sbio  = ATOMIC_LONG_INIT(0);
+          static atomic_long_t deny_sg    = ATOMIC_LONG_INIT(0);
 
           /* dry-run 判定计数。声明提前，stats_get() 在文件前部就要读，C 不允许先用后声明 */
           static atomic_long_t dry_deny  = ATOMIC_LONG_INIT(0);
@@ -1098,6 +1099,7 @@ jobs:
 
           /* 各路 kprobe 的挂载状态，status 参数要读，先声明 */
           static bool bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok;
+          static bool sg_ok;
           static bool unl_ok, rmd_ok, rna_ok;
           static bool fmod_ok, imod_ok, dbgw_ok;
 
@@ -1433,7 +1435,7 @@ jobs:
           			 "selfpin=%d refcnt=%d sig_hook=%d nokp_hook=%d guard_cnt=%d "
           			 "denied_sig=%ld denied_nokp=%ld route=0x%x "
           			 "bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d "
-          			 "fmod=%d imod=%d allow_dirs=%d "
+          			 "fmod=%d imod=%d allow_dirs=%d sg=%d "
           			 "armed=%u tamper_action=%u tamper=%ld bypass=%u enforce=%d "
           			 "afd_id=%llu\n",
           			 selfpin, module_refcount(THIS_MODULE),
@@ -1443,7 +1445,7 @@ jobs:
           			 READ_ONCE(route_mask),
           			 bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
           			 unl_ok, rmd_ok, rna_ok,
-          			 fmod_ok, imod_ok, af_dirs_cnt,
+          			 fmod_ok, imod_ok, af_dirs_cnt, sg_ok,
           			 READ_ONCE(armed), READ_ONCE(tamper_action),
           			 atomic_long_read(&tamper_hits), READ_ONCE(bypass),
           			 READ_ONCE(enforce),
@@ -1462,7 +1464,7 @@ jobs:
           static int stats_get(char *buf, const struct kernel_param *kp)
           {
           	return scnprintf(buf, PAGE_SIZE,
-          			 "ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld rm=%ld rn=%ld md=%ld kd=%ld "
+          			 "ro=%ld wr=%ld wipe=%ld bpf=%ld sf=%ld fa=%ld rm=%ld rn=%ld md=%ld kd=%ld sg=%ld "
           			 "drydeny=%ld dryallow=%ld inp=%ld sbio=%ld sbd=%ld bwrd=%ld failsafe=%ld pv=%d ev=%d\n",
           			 atomic_long_read(&deny_ro),
           			 atomic_long_read(&deny_wr),
@@ -1474,6 +1476,7 @@ jobs:
           			 atomic_long_read(&deny_rn),
           			 atomic_long_read(&deny_md),
           			 atomic_long_read(&deny_kd),
+          			 atomic_long_read(&deny_sg),
           			 atomic_long_read(&dry_deny),
           			 atomic_long_read(&dry_allow),
           			 atomic_long_read(&probe_inp),
@@ -1940,6 +1943,60 @@ jobs:
           			    current->pid, current->comm,
           			    atomic_long_read(&dry_deny));
           	return 0;
+          }
+
+          /* ================= 第 12 路：字符设备 major 21 全封 ================= */
+          /*
+           * /dev/sgN 是 SCSI generic 字符设备，可以直发 SCSI 命令：
+           *     open("/dev/sg5") -> SG_IO(WRITE(10)) -> sd 驱动 queuecommand
+           * 整条链不经过 block layer，submit_bio 那四道钩子一个都不会触发。
+           * 实测本机 /dev/sg5 对应 sdc(476GB)，TEST UNIT READY 返回 status=0，
+           * WRITE(10)/UNMAP 同理可用 —— 这是格机最省事的一条路。
+           *
+           * 为什么不按 opcode 拦：
+           *   1) blk_verify_command 是本地符号，/proc/kallsyms 里查不到，挂不上；
+           *   2) 逐条 opcode 判定补不全，厂商私有 0xC0~0xFF、SANITIZE(0x48)、
+           *      FORMAT UNIT(0x04) 补一条漏十条。
+           *
+           * 改挂 chrdev_open：所有字符设备 open 的必经点（sg_open 本身不在
+           * kallsyms，因为 sg 走标准字符设备注册），一处封掉整个 21:x，不解析
+           * 命令，也就无从绕过。触发频率低，先比 MAJOR 立即返回。
+           *
+           * 不受影响：/dev/ufs-bsg0 是 major 240 的 UFS 独立 bsg，RPMB 写和健康
+           * 信息都走它；块设备 /dev/block/* 不是字符 21。
+           */
+          static int pre_chrdev_open(struct kprobe *p, struct pt_regs *regs)
+          {
+          	struct inode *inode = (struct inode *)regs->regs[0];
+          	dev_t rdev;
+          	(void)p;
+
+          	if (!(READ_ONCE(route_mask) & 0x400))
+          		return 0;
+          	if (!inode || !S_ISCHR(inode->i_mode))
+          		return 0;
+          	rdev = inode->i_rdev;
+          	if (MAJOR(rdev) != 21)
+          		return 0;
+          	if (READ_ONCE(bypass))
+          		return 0;
+
+          	if (!READ_ONCE(enforce)) {
+          		atomic_long_inc(&dry_deny);
+          		pr_info_ratelimited("afdry: chrdev_open %u:%u pid=%d comm=%s would=DENY\n",
+          				    MAJOR(rdev), MINOR(rdev), current->pid, current->comm);
+          		return 0;
+          	}
+          	if (!deny_return(regs, -EACCES)) {
+          		pr_warn_ratelimited("antiformat: sg deny unsupported pid %d\n",
+          				    current->pid);
+          		return 0;
+          	}
+          	atomic_long_inc(&deny_sg);
+          	pr_warn_ratelimited("antiformat: sg %u:%u open denied pid=%d comm=%s total=%ld\n",
+          			    MAJOR(rdev), MINOR(rdev), current->pid, current->comm,
+          			    atomic_long_read(&deny_sg));
+          	return 1;
           }
 
           /*
@@ -3155,6 +3212,7 @@ jobs:
           static struct kprobe kp_rna;
           static struct kprobe kp_fmod;
           static struct kprobe kp_imod;
+          static struct kprobe kp_sg;
 
           /* ================= 第 9/10 路：模块加载白名单 ================= */
 
@@ -3467,7 +3525,7 @@ jobs:
           	&kp_sig, &kp_nokp,
           	&kp_bio, &kp_bwr, &kp_bfa, &kp_bpf, &kp_sfl,
           	&kp_unl, &kp_rmd, &kp_rna,
-          	&kp_fmod, &kp_imod,
+          	&kp_fmod, &kp_imod, &kp_sg,
           };
 
           static u32 af_snap[ARRAY_SIZE(af_hook_tab)];
@@ -4328,6 +4386,9 @@ jobs:
           			pr_warn("antiformat: delete_module hook unavailable\n");
           	}
 
+          	/* ---- 第 12 路：字符设备 major 21（SCSI generic）全封 ---- */
+          	af_hook("chrdev_open", &kp_sg, pre_chrdev_open, "sg-major21", &sg_ok);
+
           	/* ---- 第 11 路：debugfs kprobes/enabled 写入闸 ---- */
           	af_hook("full_proxy_write", &kp_dbgw, pre_dbgw, "kprobes-en", &dbgw_ok);
 
@@ -4346,12 +4407,12 @@ jobs:
           	pr_info("antiformat: failsafe=%us\n", failsafe_secs);
 
           	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d(%s) guard=%d "
-          		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d dbgw=%d moddir=%s\n",
+          		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d dbgw=%d sg=%d moddir=%s\n",
           		selfpin, module_refcount(THIS_MODULE),
           		sig_ok, nokp_ok, nokp_ok ? nokp_active : "-",
           		READ_ONCE(guard_pid_cnt), READ_ONCE(route_mask),
           		bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
-          		unl_ok, rmd_ok, rna_ok, dbgw_ok, moddir_str);
+          		unl_ok, rmd_ok, rna_ok, dbgw_ok, sg_ok, moddir_str);
           	pr_info("antiformat: probe noacct=%d (inp/sbio 已于 3.38 移除)\n", sbio2_ok);
           	return 0;
           }
@@ -4383,6 +4444,8 @@ jobs:
           	if (dbgw_ok)
           		unregister_kprobe(&kp_dbgw);
 
+          	if (sg_ok)
+          		unregister_kprobe(&kp_sg);
           	if (imod_ok)
           		unregister_kprobe(&kp_imod);
           	if (fmod_ok)
