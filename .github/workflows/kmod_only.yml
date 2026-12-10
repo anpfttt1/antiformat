@@ -1042,7 +1042,7 @@ jobs:
 
           /* 各路 kprobe 的挂载状态，status 参数要读，先声明 */
           static bool bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok;
-          static bool unl_ok, rmd_ok, rna_ok, rn2_ok;
+          static bool unl_ok, rmd_ok, rna_ok;
           static bool fmod_ok, imod_ok, dbgw_ok;
           static int af_dirs_cnt;
 
@@ -1306,7 +1306,7 @@ jobs:
           	return scnprintf(buf, PAGE_SIZE,
           			 "selfpin=%d refcnt=%d sig_hook=%d nokp_hook=%d guard_cnt=%d "
           			 "denied_sig=%ld denied_nokp=%ld route=0x%x "
-          			 "bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d "
+          			 "bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d "
           			 "fmod=%d imod=%d allow_dirs=%d "
           			 "armed=%u tamper_action=%u tamper=%ld bypass=%u enforce=%d\n",
           			 selfpin, module_refcount(THIS_MODULE),
@@ -1315,7 +1315,7 @@ jobs:
           			 atomic_long_read(&denied_nokp),
           			 READ_ONCE(route_mask),
           			 bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
-          			 unl_ok, rmd_ok, rna_ok, rn2_ok,
+          			 unl_ok, rmd_ok, rna_ok,
           			 fmod_ok, imod_ok, af_dirs_cnt,
           			 READ_ONCE(armed), READ_ONCE(tamper_action),
           			 atomic_long_read(&tamper_hits), READ_ONCE(bypass),
@@ -3603,7 +3603,6 @@ jobs:
           	af_hook("do_unlinkat",  &kp_unl, pre_unlink, "unlinkat",  &unl_ok);
           	af_hook("do_rmdir",     &kp_rmd, pre_unlink, "rmdir",     &rmd_ok);
           	af_hook("do_renameat2", &kp_rna, pre_rename, "renameat",  &rna_ok);
-          	rn2_ok = rna_ok;
 
           	/* ---- 第 9/10 路：模块加载白名单 ---- */
           	af_dirs_reset();
@@ -3645,12 +3644,12 @@ jobs:
           	pr_info("antiformat: failsafe=%us\n", failsafe_secs);
 
           	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d(%s) guard=%d "
-          		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d rn2=%d dbgw=%d moddir=%s\n",
+          		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d dbgw=%d moddir=%s\n",
           		selfpin, module_refcount(THIS_MODULE),
           		sig_ok, nokp_ok, nokp_ok ? nokp_active : "-",
           		READ_ONCE(guard_pid_cnt), READ_ONCE(route_mask),
           		bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
-          		unl_ok, rmd_ok, rna_ok, rn2_ok, dbgw_ok, moddir_str);
+          		unl_ok, rmd_ok, rna_ok, dbgw_ok, moddir_str);
           	pr_info("antiformat: probe noacct=%d (inp/sbio 已于 3.38 移除)\n", sbio2_ok);
           	return 0;
           }
