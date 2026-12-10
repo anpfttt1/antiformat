@@ -881,7 +881,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.41");
+          MODULE_VERSION("3.43");
 
           #define AF_MAX_GUARD 16
 
@@ -915,9 +915,21 @@ jobs:
           	return 0;
           }
 
+          /* 3.43 崩溃根因：selfpin 走 module_param_cb(..., NULL, ...) 却把 get 挂到内核的
+           * param_get_bool()。6.6 的 param_get_bool 直接 memcpy(&val, kp->arg, 1)，
+           * arg 是 NULL → 读 /sys/module/af_guard_kmod/parameters/selfpin 立刻
+           * level-2 translation fault at 0x0。afd 每轮循环都读这个文件，
+           * 于是 insmod 后两三秒必 panic（3.39 的 tcps13、3.41 的 tcps64 都是这个栈）。
+           * 自定义 get 自己取 selfpin，不再碰 kp->arg。 */
+          static int selfpin_get(char *buf, const struct kernel_param *kp)
+          {
+          	(void)kp;
+          	return sysfs_emit(buf, "%d\n", READ_ONCE(selfpin) ? 1 : 0);
+          }
+
           static const struct kernel_param_ops selfpin_ops = {
           	.set = selfpin_set,
-          	.get = param_get_bool,
+          	.get = selfpin_get,
           };
 
           /*
