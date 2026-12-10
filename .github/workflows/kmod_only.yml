@@ -842,6 +842,7 @@ jobs:
           #include <linux/atomic.h>
           #include <linux/kstrtox.h>
           #include <linux/jiffies.h>
+          #include <linux/ktime.h>
           #include <linux/mm.h>
           #include <linux/smp.h>
           #include <linux/string.h>
@@ -880,17 +881,44 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.36");
+          MODULE_VERSION("3.37");
 
           #define AF_MAX_GUARD 16
 
           /* ---------------- 参数 ------------- */
 
+          static bool guard_write_allowed(void);
+
           /*
-           * 测试阶段默认 0：允许 rmmod 热换版，不必每改一行就重启一次。
-           * 转 enforce 前把这里改回 true —— 打开后 refcnt 被顶住，rmmod 恒定 EBUSY。
+           * 正式形态：默认 true，insmod 时 try_module_get() 把 refcnt 顶到 1，
+           * 内核 delete_module() 自己回 -EBUSY（CONFIG_MODULE_FORCE_UNLOAD 未开，
+           * rmmod -f 也走不通），这就是「脚本卸不掉」的硬闸。
+           * 只有 afd（guard_write_allowed）能把它置 0，走完一次卸载；重启后自动回到 1。
            */
-          static bool selfpin;
+          static bool selfpin = true;
+
+          static int selfpin_set(const char *val, const struct kernel_param *kp)
+          {
+          	unsigned int v;
+          	int ret;
+
+          	ret = kstrtouint(val, 0, &v);
+          	if (ret)
+          		return ret;
+          	if (!guard_write_allowed()) {
+          		pr_warn_ratelimited("antiformat: selfpin write denied pid %d (%s)\n",
+          				    current->pid, current->comm);
+          		return -EPERM;
+          	}
+          	WRITE_ONCE(selfpin, v ? true : false);
+          	pr_info("antiformat: selfpin=%d\n", v ? 1 : 0);
+          	return 0;
+          }
+
+          static const struct kernel_param_ops selfpin_ops = {
+          	.set = selfpin_set,
+          	.get = param_get_bool,
+          };
 
           /*
            * enforce=0 时退回纯观测，判定照跑但一律放行；=1 才真的回 -EACCES。
@@ -900,8 +928,8 @@ jobs:
           static bool enforce = true;
           module_param(enforce, bool, 0644);
           MODULE_PARM_DESC(enforce, "1 = actually deny, 0 = dry-run observe only");
-          module_param(selfpin, bool, 0444);
-          MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (debug)");
+          module_param_cb(selfpin, &selfpin_ops, NULL, 0644);
+          MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (afd only)");
 
           /*
            * 九路开关，按位：
@@ -3299,9 +3327,47 @@ jobs:
            *   failsafe_secs=0 表示关闭，手动 insmod 调试时用默认值即可不受影响；
            *   只有 service.sh 那条开机路径会显式传 90。
            */
-          static uint failsafe_secs;
+          static uint failsafe_secs = 120;
           module_param(failsafe_secs, uint, 0644);
-          MODULE_PARM_DESC(failsafe_secs, "auto-disarm enforce if not armed within N sec; 0 = off");
+          MODULE_PARM_DESC(failsafe_secs, "auto-disarm enforce if afd heartbeat stops for N sec; 0 = off");
+
+          /*
+           * 心跳：afd 每 5 秒写一次自己的时间戳（epoch 秒），只有 afd 能写。
+           * 之前 failsafe 只判「到点还没 armed」，管不了运行期 afd 被杀的情况：
+           * 用户态死了，ko 还在全盘拒写，就成了「什么都不能写、面板也打不开」的死局。
+           * 现在 armed=1 之后改成每 30 秒查一次心跳，超时就把 enforce 降为 0 退回观测态。
+           */
+          static uint beat_ts;
+          static time64_t af_load_ts;
+
+          static int beat_set(const char *val, const struct kernel_param *kp)
+          {
+          	unsigned int v;
+          	int ret;
+
+          	ret = kstrtouint(val, 0, &v);
+          	if (ret)
+          		return ret;
+          	if (!guard_write_allowed()) {
+          		pr_warn_ratelimited("antiformat: beat write denied pid %d (%s)\n",
+          				    current->pid, current->comm);
+          		return -EPERM;
+          	}
+          	WRITE_ONCE(beat_ts, v);
+          	return 0;
+          }
+
+          static int beat_get(char *buf, const struct kernel_param *kp)
+          {
+          	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(beat_ts));
+          }
+
+          static const struct kernel_param_ops beat_ops = {
+          	.set = beat_set,
+          	.get = beat_get,
+          };
+          module_param_cb(beat, &beat_ops, NULL, 0644);
+          MODULE_PARM_DESC(beat, "afd heartbeat epoch seconds (afd only)");
 
           static struct delayed_work af_failsafe;
 
@@ -3317,15 +3383,32 @@ jobs:
           	if (READ_ONCE(af_stopping))
           		return;
 
-          	if (READ_ONCE(armed)) {
-          		pr_info("antiformat: failsafe ok, armed in time\n");
+          	if (!READ_ONCE(armed)) {
+          		/* 到点仍未 armed：这次开机没走到正常状态，退回观测态 */
+          		pr_warn("antiformat: failsafe timeout %us, not armed -> enforce=0 (dry-run)\n",
+          			failsafe_secs);
+          		WRITE_ONCE(enforce, false);
+          		atomic_long_inc(&failsafe_hits);
           		return;
           	}
 
-          	pr_warn("antiformat: failsafe timeout %us, not armed -> enforce=0 (dry-run)\n",
-          		failsafe_secs);
-          	WRITE_ONCE(enforce, false);
-          	atomic_long_inc(&failsafe_hits);
+          	if (failsafe_secs) {
+          		time64_t last = (time64_t)READ_ONCE(beat_ts);
+          		time64_t now = ktime_get_real_seconds();
+
+          		if (!last)
+          			last = af_load_ts;
+          		if (now - last > (time64_t)failsafe_secs) {
+          			pr_warn("antiformat: heartbeat lost %llds (afd dead?) -> enforce=0\n",
+          				(long long)(now - last));
+          			WRITE_ONCE(enforce, false);
+          			WRITE_ONCE(armed, 0u);
+          			atomic_long_inc(&failsafe_hits);
+          			return;
+          		}
+          	}
+          	/* 还在正常：30 秒后再查，避免高频唤醒 */
+          	schedule_delayed_work(&af_failsafe, msecs_to_jiffies(30000));
           }
 
           /*
@@ -3455,8 +3538,7 @@ jobs:
           }
 
           static int __init af_init(void)
-          {
-          	int ret;
+          {	int ret;
 
           	if (selfpin) {
           		/*
@@ -3550,6 +3632,7 @@ jobs:
           	/* 无限重启兜底：到点还没 armed 就退回观测态 */
           	INIT_DELAYED_WORK(&af_failsafe, af_failsafe_fn);
           	INIT_WORK(&af_st_work, af_st_workfn);
+          	af_load_ts = ktime_get_real_seconds();
           	if (failsafe_secs)
           		schedule_delayed_work(&af_failsafe,
           				      msecs_to_jiffies((unsigned long)failsafe_secs * 1000));
