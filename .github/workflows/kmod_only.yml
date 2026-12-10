@@ -4339,7 +4339,7 @@ jobs:
           	long d0, p0;
           	int rc = 0;
 
-          	if (layer < 1 || layer > 5)
+          	if (layer < 1 || layer > 6)
           		layer = 1;
 
           	/*
