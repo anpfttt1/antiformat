@@ -865,6 +865,8 @@ jobs:
           #include <linux/completion.h>
           #include <linux/mm.h>
           #include <linux/irq_work.h>
+          #include <linux/mutex.h>
+          #include <crypto/hash.h>
 
           /*
            * GKI 把 VFS 内部符号收进私有命名空间，不声明 import 的话 modpost 直接报
@@ -881,7 +883,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.45");
+          MODULE_VERSION("3.46");
 
           #define AF_MAX_GUARD 16
 
@@ -918,6 +920,7 @@ jobs:
           		return -EPERM;
           	}
           	WRITE_ONCE(selfpin, v ? true : false);
+          #ifndef AF_BUILTIN
           	if (!v && READ_ONCE(selfpin_held)) {
           		WRITE_ONCE(selfpin_held, false);
           		module_put(THIS_MODULE);
@@ -928,6 +931,7 @@ jobs:
           			pr_info("antiformat: selfpin re-acquired\n");
           		}
           	}
+          #endif
           	pr_info("antiformat: selfpin=%d\n", v ? 1 : 0);
           	return 0;
           }
@@ -1149,14 +1153,56 @@ jobs:
            * 读 f_path.dentry->d_name 不需要任何额外符号，file 自己握着 dentry 引用，
            * rcu 下读是安全的。
            */
+          /*
+           * 3.46：afd 的身份判据从"路径链"改成"inode"。
+           *
+           * 原判据是 d_name 链 afd/bin/<moddir>/modules/adb —— 纯名字，root 用
+           *   mount --bind /tmp/fake /data/adb/modules/fontpkg/bin
+           * 就能让整条链照样对得上，task_is_afd 认假 afd，selfpin/permit 全解锁。
+           * inode 号 + 超级块设备号是 bind mount 换不掉的（bind 过去是新 inode）。
+           *
+           * 开机会有一段"还没登记"的窗口，此时退回路径链，保证 afd 自己能启动；
+           * afd 起来后立刻写 afd_ino，之后就以 inode 为准。
+           */
+          static u64 afd_ino;
+          static u32 afd_dev;
+
+          static int afd_ino_set(const char *val, const struct kernel_param *kp)
+          {
+          	unsigned int dev = 0;
+          	unsigned long long ino = 0;
+          	(void)kp;
+
+          	if (!val)
+          		return -EINVAL;
+          	if (!strcmp(val, "clear")) {
+          		WRITE_ONCE(afd_ino, 0);
+          		WRITE_ONCE(afd_dev, 0);
+          		return 0;
+          	}
+          	if (sscanf(val, "%u:%llu", &dev, &ino) != 2 || !ino)
+          		return -EINVAL;
+          	WRITE_ONCE(afd_dev, dev);
+          	WRITE_ONCE(afd_ino, (u64)ino);
+          	pr_info("antiformat: afd identity dev=%u ino=%llu\n", dev, ino);
+          	return 0;
+          }
+
+          static const struct kernel_param_ops afd_ino_ops = {
+          	.set = afd_ino_set,
+          };
+          module_param_cb(afd_ino, &afd_ino_ops, NULL, 0644);
+          MODULE_PARM_DESC(afd_ino, "dev:ino of the real afd binary (afd only)");
+
           static bool task_is_afd(const struct task_struct *t)
           {
           	struct file *exe;
           	const struct dentry *d;
+          	struct inode *ino;
           	size_t mlen = strlen(moddir_str);
           	bool ok = false;
 
-          	if (!t || !t->mm || mlen == 0)
+          	if (!t || !t->mm)
           		return false;
 
           	/* d_parent 链和 exe_file 都是 rcu 保护的；rcu 可嵌套，
@@ -1165,6 +1211,19 @@ jobs:
 
           	exe = t->mm->exe_file;
           	if (!exe || !exe->f_path.dentry)
+          		goto out;
+
+          	/* 第一判据：inode。登记过就只认它，路径怎么伪造都没用 */
+          	ino = d_backing_inode(exe->f_path.dentry);
+          	if (ino && READ_ONCE(afd_ino) &&
+          	    READ_ONCE(afd_ino) == (u64)ino->i_ino &&
+          	    READ_ONCE(afd_dev) == (u32)ino->i_sb->s_dev) {
+          		ok = true;
+          		goto out;
+          	}
+
+          	/* 第二判据（兜底）：还没登记时按路径链认，保证 afd 能自己起来 */
+          	if (mlen == 0)
           		goto out;
 
           	d = exe->f_path.dentry;		/* afd */
@@ -1228,9 +1287,17 @@ jobs:
           	int cnt = READ_ONCE(guard_pid_cnt);
           	int i;
 
-          	if (cnt <= 0)
-          		return true;
-
+          	/*
+          	 * 3.46：三道口子收死。
+          	 *
+          	 *   以前 cnt<=0 直接 return true —— 开机早期名单还空着，
+          	 *   谁先写 selfpin=0 谁就把"防卸载"永久废掉。
+          	 *   以前最后一句是 return !has_live_afd() —— 等于"杀 afd 就能卸 ko"。
+          	 *
+          	 * 现在只认两种身份：afd 本人（inode 优先，路径兜底），或名单里的 pid。
+          	 * 后果要清楚：afd 彻底起不来时，selfpin 改不动，换 ko 只能重启。
+          	 * 这是拿可用性换边界，测试期就已经这么定。
+          	 */
           	if (task_is_afd(current))
           		return true;
 
@@ -1239,8 +1306,7 @@ jobs:
           			return true;
           	}
 
-          	/* 守护还活着就不许外人动名单；守护没了，交给 stop / 运维脚本收尾 */
-          	return !has_live_afd();
+          	return false;
           }
 
           /*
@@ -1953,6 +2019,31 @@ jobs:
           	if (!bdev)
           		return 0;
 
+          	/*
+          	 * 3.46：区间表优先。命中就拒，不命中才往下走"整盘"判定。
+          	 * 这样分区 bio 也能按扇区拦，而表空时行为与 3.45 一字不差。
+          	 */
+          	if (af_sec_armed() &&
+          	    af_sector_hit((u32)bdev->bd_dev, (u64)bio->bi_iter.bi_sector)) {
+          		if (READ_ONCE(enforce) && deny_return(regs, -EPERM)) {
+          			af_kill_bio(bio);
+          			atomic_long_inc(&deny_sbio);
+          			pr_warn_ratelimited("antiformat: sector-range write killed dev=%s sect=%llu pid=%d comm=%s total=%ld\n",
+          					    af_bdev_name(bdev),
+          					    (unsigned long long)bio->bi_iter.bi_sector,
+          					    current->pid, current->comm,
+          					    atomic_long_read(&deny_sbio));
+          			af_ev_note();
+          			return 1;
+          		}
+          		atomic_long_inc(&dry_deny);
+          		pr_info_ratelimited("afdry: sector-range dev=%s sect=%llu pid=%d comm=%s would=DENY\n",
+          				    af_bdev_name(bdev),
+          				    (unsigned long long)bio->bi_iter.bi_sector,
+          				    current->pid, current->comm);
+          		return 0;
+          	}
+
           	if (bdev->bd_partno != 0 || MAJOR(bdev->bd_dev) != 8)
           		return 0;	/* 分区或 dm，正常业务 */
 
@@ -2021,6 +2112,7 @@ jobs:
           #define AF_BLKSECDISCARD 0x127Bu
           #define AF_BLKZEROOUT   0x127Fu
           #define AF_BLKPG        0x1269u
+          #define AF_BLKRRPART    0x125Fu	/* 重读分区表，不改数据，但会清掉内核缓存的分区视图 */
 
           /* fallocate mode 里唯一会改盘上内容的两位 */
           #define AF_PUNCH_HOLE   0x02
@@ -2107,6 +2199,7 @@ jobs:
           	case AF_BLKSECDISCARD:
           	case AF_BLKZEROOUT:
           	case AF_BLKPG:
+          	case AF_BLKRRPART:
           		if (!(READ_ONCE(route_mask) & 0x4))
           			return 0;
           		if (bcls == AFV_ALLOW)
@@ -3609,6 +3702,283 @@ jobs:
           module_param_cb(armed, &armed_ops, NULL, 0644);
           MODULE_PARM_DESC(armed, "1 = start tamper self-check (set by afd after boot)");
 
+          /* ---------------- 3.46：扇区区间表 ---------------- */
+
+          /*
+           * 为什么要它
+           *
+           *   af_sbio_check() 现在只认"整盘"（partno==0 && major==8），分区 bio
+           *   一律当正常业务放行。可格机真正的落点是 boot / vendor_boot 的头部扇区，
+           *   那是分区 bio。
+           *
+           *   这张表列的是"必须拒绝的区间"，命中即拒，不命中继续走原有判定。
+           *   所以它是纯加严：表空 = 行为与 3.45 完全一致。
+           *
+           * 格式：dev:start:len,dev:start:len   （dev 是 dev_t 的十进制整数，
+           *       afd 用 stat -c %d /dev/block/by-name/boot_a 拿；len 单位为 512B 扇区）
+           *       clear 或空串 = 清空
+           */
+          #define AF_SEC_MAX 32
+
+          struct af_sec {
+          	u32 dev;
+          	u64 start;
+          	u64 len;
+          };
+
+          static struct af_sec af_secs[AF_SEC_MAX];
+          static int af_sec_cnt;
+          static DEFINE_SPINLOCK(af_sec_lock);
+
+          static bool af_sec_armed(void)
+          {
+          	return READ_ONCE(af_sec_cnt) > 0;
+          }
+
+          static bool af_sector_hit(u32 dev, u64 sec)
+          {
+          	int i;
+          	bool hit = false;
+
+          	spin_lock(&af_sec_lock);
+          	for (i = 0; i < af_sec_cnt; i++) {
+          		if (af_secs[i].dev != dev)
+          			continue;
+          		if (sec >= af_secs[i].start && sec < af_secs[i].start + af_secs[i].len) {
+          			hit = true;
+          			break;
+          		}
+          	}
+          	spin_unlock(&af_sec_lock);
+          	return hit;
+          }
+
+          static int sectors_set(const char *val, const struct kernel_param *kp)
+          {
+          	char tmp[1024];
+          	char *c, *tok;
+          	int n = 0;
+          	(void)kp;
+
+          	if (!val)
+          		return -EINVAL;
+          	if (!guard_write_allowed())
+          		return -EPERM;
+          	if (strlen(val) >= sizeof(tmp))
+          		return -E2BIG;
+          	strscpy(tmp, val, sizeof(tmp));
+
+          	spin_lock(&af_sec_lock);
+          	memset(af_secs, 0, sizeof(af_secs));
+          	af_sec_cnt = 0;
+
+          	if (tmp[0] && strcmp(tmp, "clear")) {
+          		for (c = tmp; c && *c && n < AF_SEC_MAX; c = tok) {
+          			unsigned int dev = 0;
+          			unsigned long long st = 0, ln = 0;
+
+          			tok = strchr(c, ',');
+          			if (tok)
+          				*tok++ = 0;
+          			if (sscanf(c, "%u:%llu:%llu", &dev, &st, &ln) == 3 && ln) {
+          				af_secs[n].dev = dev;
+          				af_secs[n].start = st;
+          				af_secs[n].len = ln;
+          				n++;
+          			}
+          			if (!tok)
+          				break;
+          		}
+          	}
+          	af_sec_cnt = n;
+          	spin_unlock(&af_sec_lock);
+          	pr_info("antiformat: sectors=%d\n", n);
+          	return 0;
+          }
+
+          static int sectors_get(char *buf, const struct kernel_param *kp)
+          {
+          	int i, n = 0;
+          	(void)kp;
+
+          	spin_lock(&af_sec_lock);
+          	for (i = 0; i < af_sec_cnt; i++)
+          		n += scnprintf(buf + n, PAGE_SIZE - n, "%u:%llu:%llu,",
+          			       af_secs[i].dev,
+          			       (unsigned long long)af_secs[i].start,
+          			       (unsigned long long)af_secs[i].len);
+          	spin_unlock(&af_sec_lock);
+          	if (!n)
+          		return scnprintf(buf, PAGE_SIZE, "empty\n");
+          	return n;
+          }
+
+          static const struct kernel_param_ops sectors_ops = {
+          	.set = sectors_set,
+          	.get = sectors_get,
+          };
+          module_param_cb(sectors, &sectors_ops, NULL, 0644);
+          MODULE_PARM_DESC(sectors, "dev:start:len,... must-deny sector ranges; empty = off");
+
+          /* ---------------- 3.46：清单签名服务（HMAC-SHA256） ---------------- */
+
+          /*
+           * 为什么放在内核里算
+           *
+           *   scripts.list 在 /data 上，可写；KEY 必须在不可写的一侧，否则
+           *   "给清单签名"等于自己给自己发证。所以 afd 只负责把清单字节喂进来，
+           *   MAC 由内核用 .afkey 段里的 KEY 算出来，KEY 全程不出内核态。
+           *
+           * 协议（三步接力，避免 sysfs 单次写上限）：
+           *   echo <nonce>        > mac_begin   重置上下文，nonce 必须严格递增
+           *   echo <hex>          > mac_feed    追加一段（清单原文的 hex 编码）
+           *   cat                   mac_final    读回 64 位 hex
+           *
+           * KEY 放独立段 .afkey，构建时由 workflow 随机注入 32 字节；放在 .rodata
+           * 里等于给 strings 送菜。
+           */
+          __attribute__((section(".afkey"), used, aligned(16)))
+          static const u8 af_key[32] = {
+          	0x41, 0x46, 0x4b, 0x45, 0x59, 0x2d, 0x54, 0x45,
+          	0x53, 0x54, 0x2d, 0x4b, 0x45, 0x59, 0x2d, 0x30, 0x30,
+          	0x30, 0x30, 0x2d, 0x44, 0x45, 0x56, 0x2d, 0x4f, 0x4e,
+          	0x4c, 0x59, 0x2d, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
+          };
+
+          #define AF_MAC_MAX 16384
+
+          static u8  mac_buf[AF_MAC_MAX];
+          static u32 mac_len;
+          static u32 mac_nonce_last;
+          static u8  mac_out[32];
+          static DEFINE_MUTEX(mac_lock);
+
+          static int hex_nib(int c)
+          {
+          	if (c >= '0' && c <= '9')
+          		return c - '0';
+          	if (c >= 'a' && c <= 'f')
+          		return c - 'a' + 10;
+          	if (c >= 'A' && c <= 'F')
+          		return c - 'A' + 10;
+          	return -1;
+          }
+
+          static int mac_begin_set(const char *val, const struct kernel_param *kp)
+          {
+          	u32 n = 0;
+          	(void)kp;
+
+          	if (!val)
+          		return -EINVAL;
+          	if (kstrtou32(val, 0, &n))
+          		return -EINVAL;
+          	if (!guard_write_allowed())
+          		return -EPERM;
+
+          	mutex_lock(&mac_lock);
+          	/* nonce 严格递增：挡"整个目录回滚到旧状态再重放"这种攻击 */
+          	if (n <= READ_ONCE(mac_nonce_last)) {
+          		mutex_unlock(&mac_lock);
+          		return -EALREADY;
+          	}
+          	WRITE_ONCE(mac_nonce_last, n);
+          	mac_len = 0;
+          	memset(mac_buf, 0, sizeof(mac_buf));
+          	mutex_unlock(&mac_lock);
+          	return 0;
+          }
+
+          static int mac_feed_set(const char *val, const struct kernel_param *kp)
+          {
+          	size_t l, i;
+          	(void)kp;
+
+          	if (!val)
+          		return -EINVAL;
+          	if (!guard_write_allowed())
+          		return -EPERM;
+          	l = strlen(val);
+          	if (l & 1)
+          		return -EINVAL;
+
+          	mutex_lock(&mac_lock);
+          	if (mac_len + (u32)(l / 2) > AF_MAC_MAX) {
+          		mutex_unlock(&mac_lock);
+          		return -E2BIG;
+          	}
+          	for (i = 0; i < l; i += 2) {
+          		int hi = hex_nib(val[i]);
+          		int lo = hex_nib(val[i + 1]);
+
+          		if (hi < 0 || lo < 0) {
+          			mac_len = 0;
+          			mutex_unlock(&mac_lock);
+          			return -EINVAL;
+          		}
+          		mac_buf[mac_len++] = (u8)((hi << 4) | lo);
+          	}
+          	mutex_unlock(&mac_lock);
+          	return 0;
+          }
+
+          static int af_mac_calc(const u8 *data, u32 len, u8 out[32])
+          {
+          	struct crypto_shash *tfm;
+          	struct shash_desc *desc;
+          	int ret;
+
+          	tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
+          	if (IS_ERR(tfm))
+          		return PTR_ERR(tfm);
+
+          	ret = crypto_shash_setkey(tfm, af_key, sizeof(af_key));
+          	if (ret)
+          		goto out_tfm;
+
+          	desc = kzalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
+          	if (!desc) {
+          		ret = -ENOMEM;
+          		goto out_tfm;
+          	}
+          	desc->tfm = tfm;
+          	ret = crypto_shash_digest(desc, data, len, out);
+          	kfree(desc);
+          out_tfm:
+          	crypto_free_shash(tfm);
+          	return ret;
+          }
+
+          static int mac_final_get(char *buf, const struct kernel_param *kp)
+          {
+          	int ret;
+          	(void)kp;
+
+          	mutex_lock(&mac_lock);
+          	ret = af_mac_calc(mac_buf, mac_len, mac_out);
+          	mutex_unlock(&mac_lock);
+          	if (ret)
+          		return ret;
+          	/* %*phN：内核自带的十六进制小写无分隔输出 */
+          	return scnprintf(buf, PAGE_SIZE, "%u:%*phN\n", mac_len, 32, mac_out);
+          }
+
+          static const struct kernel_param_ops mac_begin_ops = {
+          	.set = mac_begin_set,
+          };
+          static const struct kernel_param_ops mac_feed_ops = {
+          	.set = mac_feed_set,
+          };
+          static const struct kernel_param_ops mac_final_ops = {
+          	.get = mac_final_get,
+          };
+          module_param_cb(mac_begin, &mac_begin_ops, NULL, 0200);
+          MODULE_PARM_DESC(mac_begin, "write nonce to reset signing context (afd only)");
+          module_param_cb(mac_feed, &mac_feed_ops, NULL, 0200);
+          MODULE_PARM_DESC(mac_feed, "write hex chunk of manifest (afd only)");
+          module_param_cb(mac_final, &mac_final_ops, NULL, 0444);
+          MODULE_PARM_DESC(mac_final, "read '<len>:<hex hmac-sha256>'");
+
           /* ---------------- init / exit ---------------- */
 
           static int af_hook(const char *sym, struct kprobe *kp, kprobe_pre_handler_t fn,
@@ -3701,10 +4071,12 @@ jobs:
           static int __init af_init(void)
           {	int ret;
 
+          #ifndef AF_BUILTIN
           	if (selfpin) {
           		/*
           		 * 只提引用计数，不挂 kprobe。refcnt > 0 时内核 delete_module()
           		 * 自己就返回 -EBUSY，比 hook 稳得多，也没有重入风险。
+          		 * 编进 boot 后 THIS_MODULE 是 NULL，这段必须整体拿掉。
           		 */
           		if (!try_module_get(THIS_MODULE)) {
           			pr_err("antiformat: try_module_get failed\n");
@@ -3712,6 +4084,7 @@ jobs:
           		}
           		WRITE_ONCE(selfpin_held, true);
           	}
+          #endif
 
           	/* ---- 原有两层 ---- */
           	kp_sig.symbol_name = "group_send_sig_info";
@@ -3839,7 +4212,7 @@ jobs:
           	return 0;
           }
 
-          static void __exit af_exit(void)
+          static void __maybe_unused __exit af_exit(void)
           {
           	/* 先停自检，否则下面的 unregister 会被自己判成攻击 */
           	WRITE_ONCE(af_stopping, true);
@@ -4134,8 +4507,17 @@ jobs:
           };
           module_param_cb(sbiostat, &af_sbiostat_ops, NULL, 0444);
 
+          #ifdef AF_BUILTIN
+          /*
+           * 编进 boot 的形态：late_initcall 保证在 /data 挂之前就跑，但也因此
+           * 拿不到 /data/adb/.af/allow_dirs 和 moddir —— 那两项必须由 afd 在
+           * /data 挂好之后通过 sysfs 下发，未下发时按最严处理。
+           */
+          late_initcall(af_init);
+          #else
           module_init(af_init);
           module_exit(af_exit);
+          #endif
           AFEOF
           echo 'obj-m += af_guard_kmod.o' > "$WORKDIR/antiformat_kmod/Kbuild"
           export PATH="$WORKDIR/kernel_workspace/clang18/bin:$PATH"
