@@ -4403,6 +4403,33 @@ jobs:
           	}
           	bio->bi_bdev = &fake_bdev;
 
+          	/*
+          	 * 3.46：layer 6 = 扇区表判定自检。
+          	 *
+          	 * 只调 af_sector_hit()，不提交 bio —— 所以即使判定写错了也不会有任何
+          	 * 解引用风险。外部 dd 验不了这条路（厂商 oplus_secure_guard 在 VFS 层
+          	 * 就把块设备写挡了，bwr 计数根本不涨），只能在内核里直接问判定函数。
+          	 */
+          	if (layer == 6) {
+          		u32 d42 = (u32)MKDEV(8, 42);
+          		bool a_armed, a0, a1;
+
+          		fake_bdev.bd_dev = MKDEV(8, 42);
+          		fake_bdev.bd_partno = 42;
+          		a_armed = af_sec_armed();
+          		a0 = af_sector_hit(d42, 0);
+          		a1 = af_sector_hit(d42, 100);
+          		pr_info("antiformat: st[L6] armed=%d dev=0x%x hit(0)=%d hit(100)=%d\n",
+          			a_armed, d42, a0, a1);
+          		if (a_armed && a0 && !a1)
+          			pr_info("antiformat: SELFTEST6 = OK 表内命中、表外放行\n");
+          		else
+          			pr_info("antiformat: SELFTEST6 = CHECK armed=%d hit0=%d hit100=%d\n",
+          				a_armed, a0, a1);
+          		bio_put(bio);
+          		return 0;
+          	}
+
           	if (layer == 4) {
           		bio_put(bio);
           		pr_info("antiformat: st[L4] bio 分配/释放通过\n");
@@ -4492,7 +4519,7 @@ jobs:
            */
           static void af_selftest_schedule(int layer)
           {
-          	if (layer < 1 || layer > 5)
+          	if (layer < 1 || layer > 6)
           		layer = 1;
           	af_st_layer = layer;
           	schedule_work(&af_st_work);
