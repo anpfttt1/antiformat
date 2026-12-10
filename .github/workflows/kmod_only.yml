@@ -881,7 +881,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.37b");
+          MODULE_VERSION("3.38");
 
           #define AF_MAX_GUARD 16
 
@@ -1684,7 +1684,7 @@ jobs:
            *   x1 = inode, x2 = mask
            * 只关心块设备 + MAY_WRITE，其余立刻返回，热路径开销是一次比较。
            */
-          static int pre_inperm(struct kprobe *p, struct pt_regs *regs)
+          static int __maybe_unused pre_inperm(struct kprobe *p, struct pt_regs *regs)
           {
           	struct inode *inode = (struct inode *)regs->regs[1];
           	dev_t rdev;
@@ -1863,7 +1863,7 @@ jobs:
           	return 1;
           }
 
-          static int pre_sbio(struct kprobe *p, struct pt_regs *regs)
+          static int __maybe_unused pre_sbio(struct kprobe *p, struct pt_regs *regs)
           {
           	(void)p;
           	return af_sbio_check(regs, "submit_bio", &hit_sbio);
@@ -3611,14 +3611,20 @@ jobs:
           	af_hook("__arm64_sys_init_module",  &kp_imod, pre_init_module,  "init_module",  &imod_ok);
 
           	/* ---- v3.20-probe：两路只读探针，不进 self-check 表 ---- */
-          	af_hook("inode_permission", &kp_inp,  pre_inperm, "probe-inp",  &inp_ok);
+          	/* v3.38：整路撤掉。只在 open() 阶段表态，实际写盘已由 blkdev_write_iter /
+          	 * blkdev_ioctl / blkdev_fallocate / submit_bio_noacct 四层覆盖，拦了也没有增量；
+          	 * 而它是全模块最热的钩子，且在 OPPO 6.6+CFI 上改写 x0 会让函数体带着 -EACCES
+          	 * 继续跑（3.37 实测 map_id_down 页错误 panic）。*/
+          	(void)pre_inperm;
 
           	/*
           	 * 第④道双层挂点。
           	 * submit_bio 是外层壳，submit_bio_noacct 才是 f2fs/dm 实际走的路径，
           	 * 两个都要挂：谁先命中谁先拦，第一层拦住了第二层根本不会进来。
           	 */
-          	af_hook("submit_bio",        &kp_sbio,  pre_sbio,  "sbio",   &sbio_ok);
+          	/* v3.38：submit_bio() 内部第一句就是 submit_bio_noacct()，挂两层等于每次 IO
+          	 * 多一次命中，覆盖面完全一样，只保 noacct。*/
+          	(void)pre_sbio;
           	af_hook("submit_bio_noacct", &kp_sbio2, pre_sbio2, "noacct", &sbio2_ok);
 
           	/* ---- 第 11 路：debugfs kprobes/enabled 写入闸 ---- */
@@ -3645,7 +3651,7 @@ jobs:
           		READ_ONCE(guard_pid_cnt), READ_ONCE(route_mask),
           		bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok,
           		unl_ok, rmd_ok, rna_ok, rn2_ok, dbgw_ok, moddir_str);
-          	pr_info("antiformat: probe inp=%d sbio=%d noacct=%d\n", inp_ok, sbio_ok, sbio2_ok);
+          	pr_info("antiformat: probe noacct=%d (inp/sbio 已于 3.38 移除)\n", sbio2_ok);
           	return 0;
           }
 
