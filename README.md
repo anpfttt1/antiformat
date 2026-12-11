@@ -8,7 +8,8 @@
 
 1. **配置预检**（约 1 分钟，不编译）—— 断言三件事：`CONFIG_AF_GUARD=y` 真的落进 `out/.config`、`CONFIG_LSM` 串里含 `antiformat`、`security/Kconfig` 里 `source` 行真的插上了。任一不成立立刻失败，不浪费 25 分钟。
 2. **整颗 Image** —— `fast_test` 默认开，关掉 `DEBUG_INFO` / `DEBUG_INFO_BTF`；要分析崩溃调用栈时把它关掉。
-3. **真机三条判据** —— 刷完跑 `./verify.sh`：LSM 串含 antiformat、`dmesg` 有 `antiformat: armed`、`policy: ready`。三条全过才算通过。
+3. **真机判据** —— 刷完跑 `./verify.sh`：LSM 串含 antiformat、`dmesg` 有 `antiformat: armed`、`policy: ready`。
+   加 `--func` 再验一次功能性：token→claim 握手、dryrun 放行并留记录、enforce 拒绝受保护分区、enforce 下 userdata 不被误伤。全程 `bs=1 count=0`，不写任何字节。
 
 ## 开关
 
