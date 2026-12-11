@@ -27,10 +27,9 @@ config AF_GUARD
 
 	  If unsure, say N.
 
-if AF_GUARD
-
 config AF_DEFAULT_ENFORCE
 	bool "Start in enforce mode"
+	depends on AF_GUARD
 	default n
 	help
 	  Off: boot in dryrun, log what would be denied, deny nothing.
@@ -42,6 +41,7 @@ config AF_DEFAULT_ENFORCE
 
 config AF_ALLOW_LIST
 	string "Partitions allowed to be written"
+	depends on AF_GUARD
 	default "userdata,metadata,hybridswap"
 	help
 	  Comma separated partition names as they appear under
@@ -53,6 +53,7 @@ config AF_ALLOW_LIST
 
 config AF_MISC_EXC
 	bool "Allow the bootloader_message area on misc"
+	depends on AF_GUARD
 	default y
 	help
 	  A/B slot marking writes a small structure at the start of misc.
@@ -74,6 +75,7 @@ config AF_MISC_LEN
 
 config AF_CHAR_GUARD
 	bool "Guard SCSI generic / bsg character devices"
+	depends on AF_GUARD
 	default y
 	help
 	  Denies write open of the bsg (ufs-bsg) and sg char devices, which
@@ -95,6 +97,7 @@ config AF_DEFAULT_SG_MAJOR
 
 config AF_BLOCK_BIO
 	bool "Block layer submit_bio fallback"
+	depends on AF_GUARD
 	default n
 	help
 	  Adds a hook in block/blk-core.c submit_bio_noacct() to catch
@@ -113,5 +116,3 @@ config AF_BIO_WRITE
 	  f2fs reacts to I/O errors by going read-only, and on some
 	  kernels it shuts down entirely. Test on your device before
 	  enabling: this can turn a working phone into a bootloop.
-
-endif
