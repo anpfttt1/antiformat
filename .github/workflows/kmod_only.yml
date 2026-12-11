@@ -884,7 +884,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.48c");
+          MODULE_VERSION("3.48d");
           
           #define AF_MAX_GUARD 16
           
@@ -3555,7 +3555,7 @@ jobs:
           }
           
           /* 从文件父目录开始逐级比对，最后必须落在挂载根上 */
-          static bool af_dir_match(const struct dentry *d, const char *path)
+          static bool __maybe_unused af_dir_match(const struct dentry *d, const char *path)
           {
           	const char *cs[8];
           	int cl[8];
@@ -3605,27 +3605,34 @@ jobs:
           
           static bool af_path_allowed(const struct file *f)
           {
-          	const struct dentry *d;
+          	char *p, buf[AF_ALLOW_PATH];
           	int i;
           
           	if (!f || !f->f_path.dentry)
           		return false;
           	/*
-          	 * 3.48b：白名单目录里只认本模块的 ko 文件名。
-          	 * 目录本身不是 immutable（实测 lsattr 没有小写 i），
-          	 * 往 ko/ 塞一个任意名字的 .ko 就能被路径前缀直接放行。
-          	 * 限定文件名后，想替换只能覆盖同名文件，而那个文件带 immutable。
+          	 * 白名单目录里只认本模块的 ko 文件名。目录本身没有 immutable，
+          	 * 往里塞一个任意名字的 .ko 就会被路径前缀直接放行。
           	 */
           	if (strcmp(f->f_path.dentry->d_name.name, "af_guard_kmod.ko"))
           		return false;
           
-          	d = f->f_path.dentry->d_parent;
-          	if (!d)
+          	/*
+          	 * 3.48d：不再逐段比对 dentry 链。
+          	 * /data 是独立挂载的 f2fs，链走到 /data 之后 d_parent 的形态
+          	 * 依赖 dcache 状态，3.48c 放宽判据后实测依旧不命中（连模块
+          	 * 自己的 ko 都被拒）。改成 d_path 取绝对路径直接比字符串，
+          	 * 不依赖任何 dentry 形态，也不会被 bind mount 骗过去。
+          	 */
+          	p = d_path(&f->f_path, buf, sizeof(buf));
+          	if (IS_ERR(p))
           		return false;
           
           	rcu_read_lock();
           	for (i = 0; i < af_dirs_cnt; i++) {
-          		if (af_dir_match(d, af_dirs[i])) {
+          		size_t l = strlen(af_dirs[i]);
+          
+          		if (!strncmp(p, af_dirs[i], l) && p[l] == '/') {
           			rcu_read_unlock();
           			return true;
           		}
