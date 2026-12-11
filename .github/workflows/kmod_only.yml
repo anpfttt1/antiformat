@@ -884,7 +884,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.48");
+          MODULE_VERSION("3.48a");
           
           #define AF_MAX_GUARD 16
           
@@ -2112,8 +2112,16 @@ jobs:
            * kallsyms，因为 sg 走标准字符设备注册），一处封掉整个 21:x，不解析
            * 命令，也就无从绕过。触发频率低，先比 MAJOR 立即返回。
            *
-           * 不受影响：/dev/ufs-bsg0 是 major 240 的 UFS 独立 bsg，RPMB 写和健康
-           * 信息都走它；块设备 /dev/block/* 不是字符 21。
+           * 3.48a：把 major 240（ufs-bsg）一起收进来。
+           *
+           * 原来这里只封 21，注释还写着"ufs-bsg0 不受影响"。那是一条完整的绕过：
+           *   open("/dev/ufs-bsg0")
+           *   write(fd, cdb(WRITE_10, lba=0, len=0xffff), ...)
+           * bsg 是字符设备，命令直接从内核下到 SCSI 层，既不经过 blkdev_write_iter
+           * （第③道），也不产生 bio（第④道），四层防护一层都碰不到，一条命令就能
+           * 覆写 sdc。它比 /dev/sg* 更隐蔽，因为 /dev/sg* 已经被封了。
+           *
+           * 现在 240 只放行 afd 本体（健康度查询走这条），其他进程 open 一律 EACCES。
            */
           static int pre_chrdev_open(struct kprobe *p, struct pt_regs *regs)
           {
@@ -2126,9 +2134,13 @@ jobs:
           	if (!inode || !S_ISCHR(inode->i_mode))
           		return 0;
           	rdev = inode->i_rdev;
-          	if (MAJOR(rdev) != 21)
+          	if (MAJOR(rdev) != 21 && MAJOR(rdev) != 240)
           		return 0;
           	if (READ_ONCE(bypass))
+          		return 0;
+          
+          	/* 3.48a：ufs-bsg 只给 afd 读健康信息，其余一律拒 */
+          	if (MAJOR(rdev) == 240 && task_is_afd(current))
           		return 0;
           
           	if (!READ_ONCE(enforce)) {
