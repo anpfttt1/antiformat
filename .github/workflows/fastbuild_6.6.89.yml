@@ -80,6 +80,11 @@ on:
         required: true
         type: boolean
         default: 'true'
+      antiformat_enable:
+        description: '是否开启 antiformat 分区写保护(编译进内核的 LSM，拦截对白名单外分区的裸写/擦除；首次刷机建议先关)'
+        required: true
+        type: boolean
+        default: 'false'
       ccache_update:
         description: '更新ccache缓存(将本次编译生成的ccache缓存覆盖至仓库缓存，在更改编译配置、源码或需要刷新缓存时开启)'
         required: true
@@ -537,6 +542,23 @@ jobs:
           curl -sSL https://github.com/cctv18/Baseband-guard/raw/master/setup.sh | bash
           sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
 
+      - name: 启用 antiformat 分区写保护
+        if: inputs.antiformat_enable
+        run: |
+          echo "正在启用 antiformat 分区写保护(内核内 LSM)…"
+          cd kernel_workspace
+          bash ../antiformat/setup.sh "$(pwd)/common"
+          echo "CONFIG_AF_GUARD=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo 'CONFIG_AF_ALLOW_LIST="userdata,metadata,hybridswap"' >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_AF_MISC_EXC=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_AF_MISC_OFF=0" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_AF_MISC_LEN=2048" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_AF_CHAR_GUARD=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_AF_DEFAULT_BSG_MAJOR=240" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_AF_DEFAULT_SG_MAJOR=21" >> ./common/arch/arm64/configs/gki_defconfig
+          sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /antiformat/! s/selinux/selinux,antiformat/ } }' ./common/security/Kconfig
+          grep -n "antiformat" ./common/security/Kconfig || true
+
       - name: 添加制作名称
         run: |
           cd kernel_workspace
@@ -723,6 +745,7 @@ jobs:
           echo "ADIOS: ${{ github.event.inputs.adios_enable }}" >> ./ak3.log
           echo "Re-Kernel: ${{ github.event.inputs.rekernel_enable }}" >> ./ak3.log
           echo "BBG: ${{ github.event.inputs.baseband_guard }}" >> ./ak3.log
+          echo "antiformat: ${{ github.event.inputs.antiformat_enable }}" >> ./ak3.log
           zip -z ../$AK3_NAME < ./ak3.log
 
       - name: 上传 Ccache 调试日志
@@ -806,6 +829,7 @@ jobs:
           - ADIOS IO调度器支持：${{ github.event.inputs.adios_enable }}
           - Re-Kernel支持：${{ github.event.inputs.rekernel_enable }}
           - 内核级基带保护支持：${{ github.event.inputs.baseband_guard }}
+          - antiformat 分区写保护：${{ github.event.inputs.antiformat_enable }}
           - BakaSU管理器下载：[BakaSU_CI](https://github.com/cctv18/BakaSU_CI/releases)
           - SukiSU Ultra管理器下载：[SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra/releases)
           - KernelSU Next管理器下载：[KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases)
