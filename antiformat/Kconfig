@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# antiformat - 分区写保护（in-tree LSM）
+#
+
+menu "Antiformat Partition Guard"
+
+config AF_GUARD
+	bool "Enable antiformat partition write guard"
+	default n
+	depends on SECURITY
+	help
+	  Compiles a small in-tree LSM that blocks destructive block device
+	  operations (raw write open, BLKDISCARD / BLKZEROOUT / BLKROSET /
+	  BLKPG / BLKRRPART, chattr on the config dir) on every partition
+	  that is not explicitly allowed.
+
+	  Unlike a loadable kprobe module this is built into the kernel,
+	  registered through CONFIG_LSM, and needs no kernel symbols,
+	  no vermagic match and no module lifecycle. Nothing can unload it.
+
+	  IMPORTANT: CONFIG_LSM must contain "antiformat", otherwise the
+	  hooks are registered but never called. setup.sh takes care of it.
+
+	  If unsure, say N.
+
+if AF_GUARD
+
+config AF_DEFAULT_ENFORCE
+	bool "Start in enforce mode"
+	default n
+	help
+	  Off: boot in dryrun, log what would be denied, deny nothing.
+	  On:  boot in enforce, deny from the first second.
+
+	  Keep this off for the first flash on a new device: dryrun is the
+	  only way to see whether a vendor daemon needs a raw handle to a
+	  partition that is not in the allow list.
+
+config AF_ALLOW_LIST
+	string "Partitions allowed to be written"
+	default "userdata,metadata,hybridswap"
+	help
+	  Comma separated partition names as they appear under
+	  /dev/block/by-name. Slot suffix (_a / _b) is not needed.
+	  These are resolved to dev_t at boot, so the same config works
+	  across devices regardless of block major/minor numbering.
+
+	  Everything not listed is protected.
+
+config AF_MISC_EXC
+	bool "Allow the bootloader_message area on misc"
+	default y
+	help
+	  A/B slot marking writes a small structure at the start of misc.
+	  Denying the whole partition breaks markBootSuccessful and can
+	  push the device into recovery retry loops. This exception lets
+	  writes through only inside the window below.
+
+config AF_MISC_OFF
+	int "misc exception offset (bytes)"
+	depends on AF_MISC_EXC
+	default 0
+	range 0 65536
+
+config AF_MISC_LEN
+	int "misc exception length (bytes)"
+	depends on AF_MISC_EXC
+	default 2048
+	range 512 65536
+
+config AF_CHAR_GUARD
+	bool "Guard SCSI generic / bsg character devices"
+	default y
+	help
+	  Denies write open of the bsg (ufs-bsg) and sg char devices, which
+	  bypass the block layer entirely. Major numbers are dynamic, so the
+	  defaults below are only a starting point; the daemon can correct
+	  them at runtime through securityfs.
+
+config AF_DEFAULT_BSG_MAJOR
+	int "default bsg major"
+	depends on AF_CHAR_GUARD
+	default 240
+	range 0 511
+
+config AF_DEFAULT_SG_MAJOR
+	int "default sg major"
+	depends on AF_CHAR_GUARD
+	default 21
+	range 0 511
+
+config AF_BLOCK_BIO
+	bool "Block layer submit_bio fallback"
+	default n
+	help
+	  Adds a hook in block/blk-core.c submit_bio_noacct() to catch
+	  writers that never go through the userspace entry points
+	  (already-open fd, io_uring direct submission, kworker flush).
+
+	  Requires setup.sh --with-bio. Only erase operations are denied
+	  by default; see AF_BIO_WRITE.
+
+config AF_BIO_WRITE
+	bool "Also deny plain writes at bio layer"
+	depends on AF_BLOCK_BIO
+	default n
+	help
+	  Denying REQ_OP_WRITE returns BLK_STS_IOERR to the filesystem.
+	  f2fs reacts to I/O errors by going read-only, and on some
+	  kernels it shuts down entirely. Test on your device before
+	  enabling: this can turn a working phone into a bootloop.
+
+endif
+
+endmenu
