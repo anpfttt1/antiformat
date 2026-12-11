@@ -1,0 +1,26 @@
+# antiformat 编译开关
+#
+# 用法:
+#   scripts/kconfig/merge_config.sh arch/arm64/configs/gki_defconfig configs/af.fragment
+#
+# 注意 CONFIG_LSM 必须带 antiformat，且放在 selinux 之后。
+
+CONFIG_AF_GUARD=y
+
+# 新设备首次上机请保持 n（dryrun），确认 events 无异常后再开 enforce
+CONFIG_AF_DEFAULT_ENFORCE=n
+
+CONFIG_AF_ALLOW_LIST="userdata,metadata,hybridswap"
+
+CONFIG_AF_MISC_EXC=y
+CONFIG_AF_MISC_OFF=0
+CONFIG_AF_MISC_LEN=2048
+
+CONFIG_AF_CHAR_GUARD=y
+CONFIG_AF_DEFAULT_BSG_MAJOR=240
+CONFIG_AF_DEFAULT_SG_MAJOR=21
+
+# bio 层默认关闭。开了只拦擦除类；AF_BIO_WRITE 会让 f2fs 进 error 状态，慎用。
+CONFIG_AF_BLOCK_BIO=n
+
+CONFIG_LSM="landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf,antiformat"
