@@ -3411,7 +3411,7 @@ jobs:
            */
           static bool af_ko_dir_junk(const char *path)
           {
-          	char pre[AF_ALLOW_PATH];
+          	char pre[AF_PATH_MAX];
           	size_t plen;
           	const char *b;
           
