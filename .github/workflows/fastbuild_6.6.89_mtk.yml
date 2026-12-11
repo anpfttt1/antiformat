@@ -115,6 +115,11 @@ jobs:
       actions: write
       contents: read
     steps:
+      - name: 检出本仓库（antiformat/ 源码要从这里取）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: 安装环境依赖+初始化源码仓库及llvm-Clang18工具链
         run: |
           rm -rf kernel_workspace
@@ -551,6 +556,7 @@ jobs:
         run: |
           echo "正在启用 antiformat 分区写保护(内核内 LSM)…"
           cd kernel_workspace
+          test -f ../antiformat/setup.sh || { echo "!! 仓库没检出，找不到 ../antiformat/setup.sh"; exit 1; }
           bash ../antiformat/setup.sh "$(pwd)/common"
           echo "CONFIG_AF_GUARD=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_AF_DEFAULT_ENFORCE=y" >> ./common/arch/arm64/configs/gki_defconfig
