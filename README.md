@@ -15,7 +15,7 @@
 
 | 输入 | 默认 | 作用 |
 |---|---|---|
-| `antiformat_enable` | false | 把 `antiformat/` 接进 `security/` 并写入 `CONFIG_AF_*` |
+| `antiformat_enable` | true | 把 `antiformat/` 接进 `security/` 并写入 `CONFIG_AF_*` |
 | `fast_test` | true | 关 debug info，编译快约 40%，产物不用于抓栈 |
 | `ccache_update` | false | 强制刷新本分支的 ccache 缓存 |
 

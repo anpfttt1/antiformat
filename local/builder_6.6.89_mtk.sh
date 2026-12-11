@@ -33,8 +33,8 @@ read -p "是否启用Re-Kernel？(y/n，默认：n): " APPLY_REKERNEL
 APPLY_REKERNEL=${APPLY_REKERNEL:-n}
 read -p "是否启用内核级基带保护？(y/n，默认：y): " APPLY_BBG
 APPLY_BBG=${APPLY_BBG:-y}
-read -p "是否启用 antiformat 分区写保护？(y/n，默认：n): " APPLY_ANTIFORMAT
-APPLY_ANTIFORMAT=${APPLY_ANTIFORMAT:-n}
+read -p "是否启用 antiformat 分区写保护？(y/n，默认：y): " APPLY_ANTIFORMAT
+APPLY_ANTIFORMAT=${APPLY_ANTIFORMAT:-y}
 
 if [[ "$KSU_BRANCH" == "y" || "$KSU_BRANCH" == "Y" ]]; then
   KSU_TYPE="SukiSU Ultra"
