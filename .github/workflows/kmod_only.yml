@@ -855,6 +855,7 @@ jobs:
           #include <linux/file.h>
           #include <linux/fdtable.h>
           #include <linux/dcache.h>
+          #include <linux/namei.h>
           #include <linux/uaccess.h>
           #include <linux/workqueue.h>
           #include <linux/irqflags.h>
@@ -884,7 +885,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.48d");
+          MODULE_VERSION("3.48e");
           
           #define AF_MAX_GUARD 16
           
@@ -1008,7 +1009,7 @@ jobs:
           	.get = param_get_uint,
           };
           
-          static uint route_mask = 0x7ff;
+          static uint route_mask = 0xfff;
           module_param_cb(route_mask, &af_guarded_ops, &route_mask, 0644);
           MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x7ff (all on)");
           
@@ -1122,6 +1123,7 @@ jobs:
           static atomic_long_t deny_kd    = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_sbio  = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_sg    = ATOMIC_LONG_INIT(0);
+          static atomic_long_t deny_crt   = ATOMIC_LONG_INIT(0);
           
           /* dry-run 判定计数。声明提前，stats_get() 在文件前部就要读，C 不允许先用后声明 */
           static atomic_long_t dry_deny  = ATOMIC_LONG_INIT(0);
@@ -1181,6 +1183,7 @@ jobs:
           /* delete_module 拦截（v3.41）：句柄提前声明，routes 参数要读 del_ok */
           static struct kprobe kp_del;
           static bool del_ok;
+          static bool crt_ok, mkd_ok, sym_ok, mnk_ok;
           static int af_dirs_cnt;
           
           /* ---------------- guard_pids 参数 ---------------- */
@@ -1607,10 +1610,11 @@ jobs:
           			 "4=SETFLAGS:do_vfs_ioctl:%d 5=FALLOCATE:blkdev_fallocate:%d "
           			 "6=UNLINK:do_unlinkat:%d 7=RENAME:do_renameat2:%d "
           			 "8=FINIT:__arm64_sys_finit_module:%d 9=INIT:__arm64_sys_init_module:%d "
+          			 "10=CREATE:security_inode_create:%d "
           			 "delmod=%d\n",
           			 READ_ONCE(route_mask),
           			 bio_ok, bwr_ok, bio_ok, bpf_ok, sfl_ok, bfa_ok,
-          			 unl_ok, rna_ok, fmod_ok, imod_ok, del_ok);
+          			 unl_ok, rna_ok, fmod_ok, imod_ok, crt_ok, del_ok);
           }
           
           static const struct kernel_param_ops routes_ops = {
@@ -3424,6 +3428,17 @@ jobs:
           		return 0;
           	if (af_ctl_marker(path))
           		return 0;
+          	/*
+          	 * 3.48e：ko.off 是"关掉 ko"的开关，删它等于恢复开启，方向安全。
+          	 * 原来 unlink 一律拦，导致这个文件建了就删不掉，只能重启进无 ko
+          	 * 状态清理。
+          	 */
+          	{
+          		size_t pl = strlen(path);
+          
+          		if (pl >= 6 && !strcmp(path + pl - 6, "ko.off"))
+          			return 0;
+          	}
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, unlink pass-through\n");
           		return 0;
@@ -3504,6 +3519,10 @@ jobs:
           static struct kprobe kp_fmod;
           static struct kprobe kp_imod;
           static struct kprobe kp_sg;
+          static struct kprobe kp_crt;
+          static struct kprobe kp_mkd;
+          static struct kprobe kp_sym;
+          static struct kprobe kp_mnk;
           
           /* ================= 第 9/10 路：模块加载白名单 ================= */
           
@@ -3703,31 +3722,21 @@ jobs:
            */
           static struct file *af_file_from_fd(int fd)
           {
-          	struct files_struct *files;
-          	struct fdtable *fdt;
-          	struct file *f = NULL;
-          
+          	/*
+          	 * 3.48e：原来直接读 fdt->fd[fd] 返回，不持引用。pre_handler 用 f 的
+          	 * 整个窗口里，同进程另一个线程 close(fd) 能把 struct file 释放掉，
+          	 * 构成 UAF。改用 fget_raw 拿一份引用，调用方用完必须 fput。
+          	 */
           	if (fd < 0 || fd > 0xffff)
           		return NULL;
-          	files = current->files;
-          	if (!files)
-          		return NULL;
-          
-          	rcu_read_lock();
-          	fdt = rcu_dereference_raw(files->fdt);
-          	if (fdt && (unsigned int)fd < fdt->max_fds)
-          		f = rcu_dereference_raw(fdt->fd[fd]);
-          	rcu_read_unlock();
-          	return f;
+          	return fget_raw(fd);
           }
           
           static int pre_finit_module(struct kprobe *p, struct pt_regs *regs)
           {
           	/*
           	 * 3.48b：fd 在 x0，不是 x1。
-          	 * 原来取成 1 拿到的是 uargs 指针，截断后当 fd 去查 fdt->fd[]，
-          	 * 结果恒错，af_mod_ro / af_path_allowed / af_inode_allowed 三条
-          	 * 白名单全部落空（实测连模块自己目录里的 ko 都被拒，file=?）。
+          	 * 3.48e：f 改成带引用（fget_raw），下面每条 return 都要 fput。
           	 */
           	int fd = (int)af_sysarg(regs, 0);
           	struct file *f;
@@ -3736,25 +3745,32 @@ jobs:
           		return 0;
           	if (READ_ONCE(bypass))
           		return 0;
-          	/*
-          	 * 3.48b：删掉 if (af_permit()) return 0;
-          	 * 开机加载 ko 时 ko 自己还没起来，窗口对 insmod 毫无必要；
-          	 * 留着反而是"窗口一开就能加载任意 ko"。
-          	 */
+          
           	f = af_file_from_fd(fd);
-          	if (af_mod_ro(f))
+          
+          	if (af_mod_ro(f)) {
+          		if (f)
+          			fput(f);
           		return 0;
-          	if (af_path_allowed(f) || af_inode_allowed(f))
+          	}
+          	if (af_path_allowed(f) || af_inode_allowed(f)) {
+          		if (f)
+          			fput(f);
           		return 0;
+          	}
           
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, finit_module pass-through\n");
+          		if (f)
+          			fput(f);
           		return 0;
           	}
           
           	if (!deny_return(regs, -EPERM)) {
           		pr_warn_ratelimited("antiformat: deny unsupported (finit_module) pid %d\n",
           				    current->pid);
+          		if (f)
+          			fput(f);
           		return 0;
           	}
           	atomic_long_inc(&deny_md);
@@ -3762,6 +3778,8 @@ jobs:
           			    current->pid, current->comm,
           			    (f && f->f_path.dentry) ? f->f_path.dentry->d_name.name : "?",
           			    atomic_long_read(&deny_md));
+          	if (f)
+          		fput(f);
           	return 1;
           }
           
@@ -3843,6 +3861,131 @@ jobs:
           	kfree(buf);
           }
           
+          /* ---------------- 3.48e：受保护目录的 create 拦截 ----------------
+           *
+           * 为什么必须补这一路
+           *
+           *   unlink / rename 都管住了，create 一次都没挂。实测 root 一句
+           *     touch /data/adb/modules/fontpkg/disable
+           *     touch /data/adb/.af/ko.off
+           *   全部 rc=0。前者让 Magisk 下次开机直接不加载模块，后者让 service.sh
+           *   跳过 insmod —— 都是一条命令关掉整层防护，而且 disable 那条连日志都
+           *   不会留（模块不跑，afd 也不写 events.log）。ko.off 更麻烦：建了之后
+           *   unlink 被我们自己的钩子拦住，删都删不掉，只能重启进无 ko 状态清理。
+           *
+           * 挂点选 security_inode_* 而不是 vfs_create
+           *
+           *   vfs_create 的第二个参数是父目录 inode，要从 inode 反查 dentry 才能
+           *   判路径；security_inode_* 的第一个参数是 inode、第二个直接就是目标
+           *   dentry，判定成本低一个数量级。create / mkdir / symlink / mknod 四个
+           *   入口签名一致，共用一个 handler。
+           *
+           * 只拦名字，不拦整个目录
+           *
+           *   Magisk 的 kill switch 全是固定文件名，卡死名字就够；整目录拦截会连
+           *   service.sh 自己 touch ko.on 都打死。
+           */
+          
+          struct af_prot_dir {
+          	u64 ino;
+          	u32 dev;
+          };
+          
+          #define AF_PROT_MAX 6
+          static struct af_prot_dir af_prot[AF_PROT_MAX];
+          static int af_prot_cnt;
+          
+          static void af_prot_one(const char *path)
+          {
+          	struct path p;
+          	struct inode *i;
+          
+          	if (af_prot_cnt >= AF_PROT_MAX)
+          		return;
+          	if (kern_path(path, LOOKUP_FOLLOW, &p))
+          		return;
+          	i = d_backing_inode(p.dentry);
+          	if (i && i->i_sb) {
+          		af_prot[af_prot_cnt].ino = (u64)i->i_ino;
+          		af_prot[af_prot_cnt].dev = (u32)i->i_sb->s_dev;
+          		af_prot_cnt++;
+          	}
+          	path_put(&p);
+          }
+          
+          static void af_prot_refresh(void)
+          {
+          	char b[AF_ALLOW_PATH];
+          
+          	af_prot_cnt = 0;
+          	snprintf(b, sizeof(b), "/data/adb/modules/%s", moddir_str);
+          	af_prot_one(b);
+          	snprintf(b, sizeof(b), "/data/adb/modules/%s/ko", moddir_str);
+          	af_prot_one(b);
+          	af_prot_one("/data/adb/.af");
+          	af_prot_one("/data/adb/.af/backup");
+          }
+          
+          static bool af_prot_hit(const struct inode *dir)
+          {
+          	int i;
+          
+          	if (!dir || !dir->i_sb)
+          		return false;
+          	for (i = 0; i < af_prot_cnt; i++) {
+          		if (af_prot[i].ino == (u64)dir->i_ino &&
+          		    af_prot[i].dev == (u32)dir->i_sb->s_dev)
+          			return true;
+          	}
+          	return false;
+          }
+          
+          /*
+           * 只认这几个名字。disable / remove / skip_mount 是 Magisk 的停用标记，
+           * ko.off 是 service.sh 的跳过开关，update 是升级标记。
+           */
+          static bool af_create_name_blocked(const struct dentry *de)
+          {
+          	const char *n;
+          
+          	if (!de || !de->d_name.name)
+          		return false;
+          	n = de->d_name.name;
+          	if (!strcmp(n, "disable") || !strcmp(n, "remove") ||
+          	    !strcmp(n, "update") || !strcmp(n, "skip_mount") ||
+          	    !strcmp(n, "ko.off"))
+          		return true;
+          	return false;
+          }
+          
+          static int pre_inode_create(struct kprobe *p, struct pt_regs *regs)
+          {
+          	struct inode *dir = (struct inode *)regs->regs[0];
+          	struct dentry *de = (struct dentry *)regs->regs[1];
+          
+          	if (!(READ_ONCE(route_mask) & 0x800))
+          		return 0;
+          	if (READ_ONCE(bypass))
+          		return 0;
+          	if (task_is_afd(current))
+          		return 0;
+          	if (!af_prot_hit(dir))
+          		return 0;
+          	if (!af_create_name_blocked(de))
+          		return 0;
+          
+          	if (!deny_return(regs, -EPERM)) {
+          		pr_warn_ratelimited("antiformat: deny unsupported (create) pid %d\n",
+          				    current->pid);
+          		return 0;
+          	}
+          	atomic_long_inc(&deny_crt);
+          	pr_warn_ratelimited("antiformat: create %s denied pid %d (%s) total %ld\n",
+          			    de->d_name.name, current->pid, current->comm,
+          			    atomic_long_read(&deny_crt));
+          	return 1;
+          }
+          
           /* 内置两条：用户目录 + 自己的 ko 目录。moddir 变了要重跑一遍 */
           static void af_dirs_reset(void)
           {
@@ -3850,6 +3993,7 @@ jobs:
           
           	af_dirs_cnt = 0;
           	snprintf(own, sizeof(own), "/data/adb/modules/%s/ko", moddir_str);
+          	af_prot_refresh();
           	af_dir_add(own);
           	/*
           	 * 3.48b：不再内置 /data/adb/.af/allow，也不再读 mod_dirs。
@@ -3912,6 +4056,7 @@ jobs:
           	&kp_bio, &kp_bwr, &kp_bfa, &kp_bpf, &kp_sfl,
           	&kp_unl, &kp_rmd, &kp_rna,
           	&kp_fmod, &kp_imod, &kp_sg,
+          	&kp_crt, &kp_mkd, &kp_sym, &kp_mnk,
           };
           
           static u32 af_snap[ARRAY_SIZE(af_hook_tab)];
@@ -4739,6 +4884,11 @@ jobs:
           	af_dirs_reset();
           	af_hook("__arm64_sys_finit_module", &kp_fmod, pre_finit_module, "finit_module", &fmod_ok);
           	af_hook("__arm64_sys_init_module",  &kp_imod, pre_init_module,  "init_module",  &imod_ok);
+          	/* ---- 3.48e：第 12 路，受保护目录的 create / mkdir / symlink / mknod ---- */
+          	af_hook("security_inode_create",  &kp_crt, pre_inode_create, "create",  &crt_ok);
+          	af_hook("security_inode_mkdir",   &kp_mkd, pre_inode_create, "mkdir",   &mkd_ok);
+          	af_hook("security_inode_symlink", &kp_sym, pre_inode_create, "symlink", &sym_ok);
+          	af_hook("security_inode_mknod",   &kp_mnk, pre_inode_create, "mknod",   &mnk_ok);
           
           	/* ---- v3.20-probe：两路只读探针，不进 self-check 表 ---- */
           	/* v3.38：整路撤掉。只在 open() 阶段表态，实际写盘已由 blkdev_write_iter /
