@@ -885,7 +885,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.48e");
+          MODULE_VERSION("3.48f");
           
           #define AF_MAX_GUARD 16
           
@@ -3404,6 +3404,29 @@ jobs:
            *   x0 = dfd, x1 = struct filename *
            *   name->name 是内核态字符串，但可能是相对名（"t3"），必须配 dfd 拼成全路径
            */
+          /*
+           * 3.48f：ko 目录里只该有 af_guard_kmod.ko。白名单化之后新文件建不出来，
+           * 但历史上已经扔进去的东西（zz_evil.ko 这类）还躺在盘上。删除是安全方向，
+           * 放行，不然只能重启进无 ko 状态清。
+           */
+          static bool af_ko_dir_junk(const char *path)
+          {
+          	char pre[AF_ALLOW_PATH];
+          	size_t plen;
+          	const char *b;
+          
+          	if (!path)
+          		return false;
+          	snprintf(pre, sizeof(pre), "/data/adb/modules/%s/ko/", moddir_str);
+          	plen = strlen(pre);
+          	if (strncmp(path, pre, plen))
+          		return false;
+          	b = path + plen;
+          	if (!*b || strchr(b, '/'))
+          		return false;
+          	return strcmp(b, "af_guard_kmod.ko") != 0;
+          }
+          
           static int pre_unlink(struct kprobe *p, struct pt_regs *regs)
           {
           	int dfd = (int)regs->regs[0];
@@ -3439,6 +3462,8 @@ jobs:
           		if (pl >= 6 && !strcmp(path + pl - 6, "ko.off"))
           			return 0;
           	}
+          	if (af_ko_dir_junk(path))
+          		return 0;
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, unlink pass-through\n");
           		return 0;
@@ -3886,16 +3911,20 @@ jobs:
            *   service.sh 自己 touch ko.on 都打死。
            */
           
+          #define AF_PROT_MOD    0
+          #define AF_PROT_KODIR  1
+          
           struct af_prot_dir {
           	u64 ino;
           	u32 dev;
+          	u32 kind;
           };
           
           #define AF_PROT_MAX 6
           static struct af_prot_dir af_prot[AF_PROT_MAX];
           static int af_prot_cnt;
           
-          static void af_prot_one(const char *path)
+          static void af_prot_one(const char *path, u32 kind)
           {
           	struct path p;
           	struct inode *i;
@@ -3908,6 +3937,7 @@ jobs:
           	if (i && i->i_sb) {
           		af_prot[af_prot_cnt].ino = (u64)i->i_ino;
           		af_prot[af_prot_cnt].dev = (u32)i->i_sb->s_dev;
+          		af_prot[af_prot_cnt].kind = kind;
           		af_prot_cnt++;
           	}
           	path_put(&p);
@@ -3919,38 +3949,82 @@ jobs:
           
           	af_prot_cnt = 0;
           	snprintf(b, sizeof(b), "/data/adb/modules/%s", moddir_str);
-          	af_prot_one(b);
+          	af_prot_one(b, AF_PROT_MOD);
           	snprintf(b, sizeof(b), "/data/adb/modules/%s/ko", moddir_str);
-          	af_prot_one(b);
-          	af_prot_one("/data/adb/.af");
-          	af_prot_one("/data/adb/.af/backup");
+          	af_prot_one(b, AF_PROT_KODIR);
+          	af_prot_one("/data/adb/.af", AF_PROT_MOD);
+          	af_prot_one("/data/adb/.af/backup", AF_PROT_MOD);
           }
           
-          static bool af_prot_hit(const struct inode *dir)
+          /*
+           * 3.48f：这张表原来只在 init 里拍一次快照。实测把 .af 目录删掉再让 afd
+           * 重建之后，inode 变了，表里还是旧的那个，ko.off 当场就能建出来 —— 保护
+           * 跟着目录的 inode 走，目录一换就失守。现在两条腿：
+           *   1) 写 prot_refresh 立即重拍（afd 建完 .af 后调一下）
+           *   2) 30 秒一次后台重拍，afd 忘了调也能自己跟上
+           * 表很小，kern_path 四次，代价可以忽略。
+           */
+          static struct delayed_work af_prot_wq;
+          
+          static void af_prot_work(struct work_struct *w)
+          {
+          	(void)w;
+          	af_prot_refresh();
+          	schedule_delayed_work(&af_prot_wq, 30 * HZ);
+          }
+          
+          static uint prot_arg;
+          
+          static int prot_set(const char *val, const struct kernel_param *kp)
+          {
+          	int r = af_guarded_set(val, kp);
+          
+          	if (!r)
+          		af_prot_refresh();
+          	return r;
+          }
+          
+          static const struct kernel_param_ops prot_ops = {
+          	.set = prot_set,
+          	.get = param_get_uint,
+          };
+          
+          module_param_cb(prot_refresh, &prot_ops, &prot_arg, 0644);
+          MODULE_PARM_DESC(prot_refresh, "write any value to re-cache protected dir inodes now");
+          
+          static int af_prot_kind(const struct inode *dir)
           {
           	int i;
           
           	if (!dir || !dir->i_sb)
-          		return false;
+          		return -1;
           	for (i = 0; i < af_prot_cnt; i++) {
           		if (af_prot[i].ino == (u64)dir->i_ino &&
           		    af_prot[i].dev == (u32)dir->i_sb->s_dev)
-          			return true;
+          			return (int)af_prot[i].kind;
           	}
-          	return false;
+          	return -1;
           }
           
           /*
            * 只认这几个名字。disable / remove / skip_mount 是 Magisk 的停用标记，
            * ko.off 是 service.sh 的跳过开关，update 是升级标记。
            */
-          static bool af_create_name_blocked(const struct dentry *de)
+          static bool af_create_name_blocked(int kind, const struct dentry *de)
           {
           	const char *n;
           
           	if (!de || !de->d_name.name)
           		return false;
           	n = de->d_name.name;
+          	/*
+          	 * ko 目录倒过来判：这里只允许我们自己那一个 ko。实测 root 能
+          	 * touch 出 zz_evil.ko 这种名字，虽然 insmod 会被 finit 那关拦，
+          	 * 但文件建出来就删不掉（unlink 拦着），只能重启清，纯属给自己
+          	 * 找麻烦。白名单化之后既堵了扔垃圾，也顺手把目录内容固定死。
+          	 */
+          	if (kind == AF_PROT_KODIR)
+          		return strcmp(n, "af_guard_kmod.ko") != 0;
           	if (!strcmp(n, "disable") || !strcmp(n, "remove") ||
           	    !strcmp(n, "update") || !strcmp(n, "skip_mount") ||
           	    !strcmp(n, "ko.off"))
@@ -3962,6 +4036,7 @@ jobs:
           {
           	struct inode *dir = (struct inode *)regs->regs[0];
           	struct dentry *de = (struct dentry *)regs->regs[1];
+          	int kind;
           
           	if (!(READ_ONCE(route_mask) & 0x800))
           		return 0;
@@ -3969,9 +4044,10 @@ jobs:
           		return 0;
           	if (task_is_afd(current))
           		return 0;
-          	if (!af_prot_hit(dir))
+          	kind = af_prot_kind(dir);
+          	if (kind < 0)
           		return 0;
-          	if (!af_create_name_blocked(de))
+          	if (!af_create_name_blocked(kind, de))
           		return 0;
           
           	if (!deny_return(regs, -EPERM)) {
@@ -4941,6 +5017,9 @@ jobs:
           
           	/* 全部注册完再采快照，注册中途采会把"还没挂上"记成基准 */
           	af_snapshot();
+          	INIT_DELAYED_WORK(&af_prot_wq, af_prot_work);
+          	schedule_delayed_work(&af_prot_wq, 30 * HZ);
+          
           	INIT_DELAYED_WORK(&af_chk, af_check_work);
           	schedule_delayed_work(&af_chk, msecs_to_jiffies(500));
           
@@ -4968,6 +5047,7 @@ jobs:
           {
           	/* 先停自检，否则下面的 unregister 会被自己判成攻击 */
           	WRITE_ONCE(af_stopping, true);
+          	cancel_delayed_work_sync(&af_prot_wq);
           	cancel_delayed_work_sync(&af_chk);
           	cancel_delayed_work_sync(&af_failsafe);
           	cancel_work_sync(&af_st_work);
