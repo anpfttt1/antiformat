@@ -17,6 +17,7 @@
 #include <linux/mount.h>
 #include <linux/namei.h>
 #include <linux/blkdev.h>
+#include <linux/blkpg.h>
 #include <linux/mutex.h>
 #include <linux/dcache.h>
 #include <linux/uaccess.h>
@@ -173,15 +174,12 @@ static int af_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 /* inode 钩子：只守 .af                                                */
 /* ------------------------------------------------------------------ */
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-static int af_inode_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
-			    struct iattr *attr)
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-static int af_inode_setattr(struct user_namespace *mnt_userns,
-			    struct dentry *dentry, struct iattr *attr)
-#else
+/*
+ * hook 签名说明：inode_setattr / inode_create 这两个 LSM hook 从不接收
+ * mnt_idmap——带 idmap 的是 inode_operations 那一层，security_inode_setattr()
+ * 在调用 hook 时只把 (dentry, attr) 传下来。5.4 ~ 6.12 都是这个形状。
+ */
 static int af_inode_setattr(struct dentry *dentry, struct iattr *attr)
-#endif
 {
 	if (!dentry)
 		return 0;
@@ -192,15 +190,7 @@ static int af_inode_setattr(struct dentry *dentry, struct iattr *attr)
 	return -EPERM;
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
-static int af_inode_create(struct mnt_idmap *idmap, struct inode *dir,
-			   struct dentry *dentry, umode_t mode)
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-static int af_inode_create(struct user_namespace *mnt_userns, struct inode *dir,
-			   struct dentry *dentry, umode_t mode)
-#else
 static int af_inode_create(struct inode *dir, struct dentry *dentry, umode_t mode)
-#endif
 {
 	if (!af_is_af_dir(dir))
 		return 0;
@@ -208,7 +198,7 @@ static int af_inode_create(struct inode *dir, struct dentry *dentry, umode_t mod
 		return 0;
 
 	/* .af 下只允许 token / policy 这类自建文件，其余拒 */
-	af_event("create", dentry->d_name.name, AF_DENY);
+	af_event("create", (const char *)dentry->d_name.name, AF_DENY);
 	return -EPERM;
 }
 
@@ -216,7 +206,7 @@ static int af_inode_unlink(struct inode *dir, struct dentry *dentry)
 {
 	if (!af_is_af_dir(dir))
 		return 0;
-	af_event("unlink", dentry && dentry->d_name.name ? dentry->d_name.name : "?", AF_DENY);
+	af_event("unlink", dentry && dentry->d_name.name ? (const char *)dentry->d_name.name : "?", AF_DENY);
 	return -EPERM;
 }
 
@@ -224,7 +214,7 @@ static int af_inode_rmdir(struct inode *dir, struct dentry *dentry)
 {
 	if (!af_is_af_dir(dir))
 		return 0;
-	af_event("rmdir", dentry && dentry->d_name.name ? dentry->d_name.name : "?", AF_DENY);
+	af_event("rmdir", dentry && dentry->d_name.name ? (const char *)dentry->d_name.name : "?", AF_DENY);
 	return -EPERM;
 }
 
@@ -261,6 +251,12 @@ int __init af_lsm_init(void)
 	if (ret)
 		return ret;
 
+	/*
+	 * 6.x 的 struct lsm_info 已经没有 .hooks 字段了，hook 必须自己在 init
+	 * 里挂到全局链表上，否则编译能过、运行期一个都不会被调用。
+	 */
+	security_add_hooks(af_hooks, ARRAY_SIZE(af_hooks), "antiformat");
+
 	ret = af_sysfs_init();
 	if (ret)
 		return ret;
@@ -270,17 +266,7 @@ int __init af_lsm_init(void)
 	return 0;
 }
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
 DEFINE_LSM(antiformat) = {
 	.name	= "antiformat",
 	.init	= af_lsm_init,
-	.hooks	= af_hooks,
 };
-#else
-static int __init af_lsm_legacy(void)
-{
-	security_add_hooks(af_hooks, ARRAY_SIZE(af_hooks), "antiformat");
-	return af_lsm_init();
-}
-__initcall(af_lsm_legacy);
-#endif
