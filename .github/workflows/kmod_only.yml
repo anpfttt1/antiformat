@@ -885,7 +885,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.48h");
+          MODULE_VERSION("3.48i");
           
           #define AF_MAX_GUARD 16
           
@@ -3924,36 +3924,58 @@ jobs:
           static struct af_prot_dir af_prot[AF_PROT_MAX];
           static int af_prot_cnt;
           
-          static void af_prot_one(const char *path, u32 kind)
+          static int af_prot_one_into(struct af_prot_dir *t, int n, int max,
+          			    const char *path, u32 kind)
           {
           	struct path p;
           	struct inode *i;
           
-          	if (af_prot_cnt >= AF_PROT_MAX)
-          		return;
+          	if (n >= max)
+          		return n;
           	if (kern_path(path, LOOKUP_FOLLOW, &p))
-          		return;
+          		return n;
           	i = d_backing_inode(p.dentry);
           	if (i && i->i_sb) {
-          		af_prot[af_prot_cnt].ino = (u64)i->i_ino;
-          		af_prot[af_prot_cnt].dev = (u32)i->i_sb->s_dev;
-          		af_prot[af_prot_cnt].kind = kind;
-          		af_prot_cnt++;
+          		t[n].ino = (u64)i->i_ino;
+          		t[n].dev = (u32)i->i_sb->s_dev;
+          		t[n].kind = kind;
+          		n++;
           	}
           	path_put(&p);
+          	return n;
           }
           
           static void af_prot_refresh(void)
           {
+          	struct af_prot_dir tmp[AF_PROT_MAX];
           	char b[AF_ALLOW_PATH];
+          	int n = 0;
           
-          	af_prot_cnt = 0;
+          	/*
+          	 * 3.48i：3.48f 在这里先 af_prot_cnt = 0 再重填，是这次 create 整体
+          	 * 失效的根因。刷新是从 delayed_work 里每 30 秒跑一次的，kworker 的
+          	 * fs_struct 与 SELinux 上下文跟 insmod 时那个 shell 不是一回事，
+          	 * kern_path 在这个上下文里拿不到 /data 下的目录 —— 于是表被清零后
+          	 * 再也填不回来，af_prot_kind() 恒 -1，create 一路全放行。
+          	 * 表现就是：手动 insmod 完立刻测是拦得住的（表是 init 那次填的），
+          	 * 开机 30 秒之后再测，disable / ko.off 随便建。
+          	 * 现在先填到临时数组，只有真的拿到东西才整体提交；一个都没拿到就
+          	 * 保留旧表，宁可缓存旧 inode 也不把保护清空。
+          	 */
+          	n = af_prot_one_into(tmp, n, AF_PROT_MAX, "/data/adb/.af", AF_PROT_MOD);
           	snprintf(b, sizeof(b), "/data/adb/modules/%s", moddir_str);
-          	af_prot_one(b, AF_PROT_MOD);
+          	n = af_prot_one_into(tmp, n, AF_PROT_MAX, b, AF_PROT_MOD);
           	snprintf(b, sizeof(b), "/data/adb/modules/%s/ko", moddir_str);
-          	af_prot_one(b, AF_PROT_KODIR);
-          	af_prot_one("/data/adb/.af", AF_PROT_MOD);
-          	af_prot_one("/data/adb/.af/backup", AF_PROT_MOD);
+          	n = af_prot_one_into(tmp, n, AF_PROT_MAX, b, AF_PROT_KODIR);
+          	n = af_prot_one_into(tmp, n, AF_PROT_MAX, "/data/adb/.af/backup", AF_PROT_MOD);
+          
+          	if (n <= 0) {
+          		pr_warn_ratelimited("antiformat: prot refresh got nothing, keep old cnt=%d\n",
+          				    READ_ONCE(af_prot_cnt));
+          		return;
+          	}
+          	memcpy(af_prot, tmp, sizeof(tmp[0]) * (size_t)n);
+          	WRITE_ONCE(af_prot_cnt, n);
           }
           
           /*
@@ -3992,7 +4014,7 @@ jobs:
           module_param_cb(prot_refresh, &prot_ops, &prot_arg, 0644);
           MODULE_PARM_DESC(prot_refresh, "write any value to re-cache protected dir inodes now");
           
-          static uint af_dbg_prot = 1;
+          static uint af_dbg_prot;
           module_param(af_dbg_prot, uint, 0644);
           MODULE_PARM_DESC(af_dbg_prot, "1 = log create misses with dir ino/dev");
           
