@@ -11,6 +11,11 @@ env:
 on:
   workflow_dispatch:
     inputs:
+      fast_test:
+        description: '测试用快速编译（关 debug info，约快 40%；产物不用于分析崩溃调用栈）'
+        required: true
+        type: boolean
+        default: true
       ksu_type:
         description: 'KernelSU分支(BakaSU/SukiSU Ultra/KernelSU Next/KSU(原版)/无内置KSU,默认BakaSU)'
         required: true
@@ -586,6 +591,7 @@ jobs:
       - name: 构建内核
         run: |
           WORKDIR="$(pwd)"
+          cd "$WORKDIR/kernel_workspace/common"
           export PATH="/usr/lib/ccache:$PATH"
           export PATH="$WORKDIR/kernel_workspace/clang18/bin:$PATH"
           export PATH="$WORKDIR/kernel_workspace/build-tools/bin:$PATH"
@@ -655,6 +661,10 @@ jobs:
           sudo rm -rf /opt/ghc &
           sudo rm -rf /opt/hostedtoolcache/CodeQL &
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="ccache clang" LD="ld.lld" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig &&
+          if [ "${{ github.event.inputs.fast_test }}" != "false" ]; then
+            echo "fast_test: 关闭 debug info，缩短编译时间"
+            ./scripts/config --file out/.config -d DEBUG_INFO -d DEBUG_INFO_BTF -e DEBUG_INFO_NONE
+          fi &&
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
           
           # 编译后时间劫持二次校验
