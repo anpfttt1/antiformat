@@ -589,6 +589,21 @@ jobs:
           sed -i 's/${scm_version}//' ./common/scripts/setlocalversion
           echo "CONFIG_LOCALVERSION_AUTO=n" >> ./common/arch/arm64/configs/gki_defconfig
            
+      - name: 配置预检（不编译，一分钟内出结论）
+        if: inputs.antiformat_enable
+        run: |
+          set -e
+          cd kernel_workspace/common
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out gki_defconfig > /dev/null
+          echo "--- antiformat 相关配置 ---"
+          grep -E '^CONFIG_AF_' out/.config || true
+          echo "--- LSM 串 ---"
+          grep '^CONFIG_LSM=' out/.config
+          grep -q '^CONFIG_AF_GUARD=y' out/.config || { echo "!! CONFIG_AF_GUARD 没生效（Kconfig 依赖写错了？）"; exit 1; }
+          grep '^CONFIG_LSM=' out/.config | grep -q 'antiformat' || { echo "!! CONFIG_LSM 里没有 antiformat，hook 注册了也不会被调用"; exit 1; }
+          grep -q 'security/antiformat/Kconfig' security/Kconfig || { echo "!! security/Kconfig 没插进 source 行"; exit 1; }
+          echo "配置预检通过"
+
       - name: 构建内核
         run: |
           WORKDIR="$(pwd)"
@@ -669,6 +684,9 @@ jobs:
             echo "fast_test: 关闭 debug info，缩短编译时间"
             ./scripts/config --file out/.config -d DEBUG_INFO -d DEBUG_INFO_BTF -e DEBUG_INFO_NONE
           fi &&
+          make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error olddefconfig &&
+          echo "--- 收敛后的关键配置 ---" &&
+          grep -E '^CONFIG_(AF_|LSM=|DEBUG_INFO)' out/.config &&
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CC="$(pwd)/cc-wrapper" LD="$(pwd)/ld-wrapper" HOSTLD=ld.lld O=out KCFLAGS+=-O2 KCFLAGS+=-Wno-error Image
           
           # 编译后时间劫持二次校验
@@ -680,6 +698,14 @@ jobs:
           ccache -s
           echo "编译后空间:"
           df -h
+
+      - name: 产物体检
+        run: |
+          IMG=kernel_workspace/common/out/arch/arm64/boot/Image
+          ls -l "$IMG" || { echo "!! 没找到 Image"; exit 1; }
+          test -s "$IMG" || { echo "!! Image 是空的"; exit 1; }
+          echo "--- 产物里的 LSM 串 ---"
+          grep '^CONFIG_LSM=' kernel_workspace/common/out/.config
 
       - name: 保存新的 ccache 缓存
         if: inputs.ccache_update || steps.ccache-restore.outputs.cache-hit != 'true'
