@@ -593,7 +593,9 @@ jobs:
       - name: 配置预检（不编译，一分钟内出结论）
         run: |
           set -e
-          cd kernel_workspace/common
+          cd "$GITHUB_WORKSPACE/kernel_workspace"
+          export PATH="$GITHUB_WORKSPACE/kernel_workspace/clang18/bin:$GITHUB_WORKSPACE/kernel_workspace/build-tools/bin:$PATH"
+          cd common
           make -j$(nproc --all) LLVM=1 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out gki_defconfig > /dev/null
           echo "--- antiformat 相关配置 ---"
           grep -E '^CONFIG_AF_' out/.config || true
