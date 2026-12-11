@@ -829,7 +829,7 @@ jobs:
            *        tamper_action: 0=panic(默认) 1=freeze 2=rearm
            *        2 只把被摘的钩子重新挂回去，不杀内核，用于排查阶段。
            */
-
+          
           #include <linux/module.h>
           #include <linux/kprobes.h>
           #include <linux/kernel.h>
@@ -868,7 +868,7 @@ jobs:
           #include <linux/mutex.h>
           #include <linux/uio.h>
           #include <crypto/hash.h>
-
+          
           /*
            * GKI 把 VFS 内部符号收进私有命名空间，不声明 import 的话 modpost 直接报
            * "uses symbol filp_open from namespace ... but does not import it"。
@@ -876,22 +876,22 @@ jobs:
            * 显式声明后 modpost 放行，加载时内核按 namespace 匹配也认。
            */
           MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
-
+          
           #if !IS_ENABLED(CONFIG_KPROBES)
           #error "antiformat: 需要 CONFIG_KPROBES，否则拦截层整体不成立"
           #endif
-
+          
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.47d");
-
+          MODULE_VERSION("3.48");
+          
           #define AF_MAX_GUARD 16
-
+          
           /* ---------------- 参数 ------------- */
-
+          
           static bool guard_write_allowed(void);
-
+          
           /*
            * 正式形态：默认 true，insmod 时 try_module_get() 把 refcnt 顶到 1，
            * 内核 delete_module() 自己回 -EBUSY（CONFIG_MODULE_FORCE_UNLOAD 未开，
@@ -906,12 +906,12 @@ jobs:
            * 现在把「持有」单独记一位，写 0 时还回去，写 1 时重新拿，一次一还。
            */
           static bool selfpin_held;
-
+          
           static int selfpin_set(const char *val, const struct kernel_param *kp)
           {
           	unsigned int v;
           	int ret;
-
+          
           	ret = kstrtouint(val, 0, &v);
           	if (ret)
           		return ret;
@@ -936,7 +936,7 @@ jobs:
           	pr_info("antiformat: selfpin=%d\n", v ? 1 : 0);
           	return 0;
           }
-
+          
           /* 3.43 崩溃根因：selfpin 走 module_param_cb(..., NULL, ...) 却把 get 挂到内核的
            * param_get_bool()。6.6 的 param_get_bool 直接 memcpy(&val, kp->arg, 1)，
            * arg 是 NULL → 读 /sys/module/af_guard_kmod/parameters/selfpin 立刻
@@ -948,12 +948,12 @@ jobs:
           	(void)kp;
           	return sysfs_emit(buf, "%d\n", READ_ONCE(selfpin) ? 1 : 0);
           }
-
+          
           static const struct kernel_param_ops selfpin_ops = {
           	.set = selfpin_set,
           	.get = selfpin_get,
           };
-
+          
           /*
            * enforce=0 时退回纯观测，判定照跑但一律放行；=1 才真的回 -EACCES。
            *
@@ -966,7 +966,7 @@ jobs:
           static bool enforce = true;
           module_param_cb(selfpin, &selfpin_ops, NULL, 0644);
           MODULE_PARM_DESC(selfpin, "pin refcount so rmmod always fails; 0 = removable (afd only)");
-
+          
           /*
            * 九路开关，按位：
            *   bit0 blkroset   bit1 bwrite(默认关) bit2 bwipe  bit3 bsys
@@ -992,7 +992,7 @@ jobs:
            * 守护没起来（cnt<=0）时仍然放行，那是卸载 / 救援流程，不能把自己锁死。
            */
           static bool guard_write_allowed(void);
-
+          
           static int af_guarded_set(const char *val, const struct kernel_param *kp)
           {
           	if (!guard_write_allowed()) {
@@ -1002,16 +1002,16 @@ jobs:
           	}
           	return param_set_uint(val, kp);
           }
-
+          
           static const struct kernel_param_ops af_guarded_ops = {
           	.set = af_guarded_set,
           	.get = param_get_uint,
           };
-
+          
           static uint route_mask = 0x7ff;
           module_param_cb(route_mask, &af_guarded_ops, &route_mask, 0644);
           MODULE_PARM_DESC(route_mask, "per-route enable bits, default 0x7ff (all on)");
-
+          
           /* 3.47：bool 版写闸，只给 enforce 用。语义与 af_guarded_set 一致，
              区别只是落值走 param_set_bool，接受 "0/1/Y/N"。 */
           static int af_guarded_bool_set(const char *val, const struct kernel_param *kp)
@@ -1023,20 +1023,64 @@ jobs:
           	}
           	return param_set_bool(val, kp);
           }
-
+          
           static const struct kernel_param_ops af_guarded_bool_ops = {
           	.set = af_guarded_bool_set,
           	.get = param_get_bool,
           };
-
+          
           module_param_cb(enforce, &af_guarded_bool_ops, &enforce, 0644);
           MODULE_PARM_DESC(enforce, "1 = actually deny, 0 = dry-run observe only (afd writable)");
-
-          /* 模块目录名，用于第 5 路判断 chattr 目标。afd 启动时可以改写。 */
+          
+          /* 模块目录名，用于第 5 路判断 chattr 目标。
+           *
+           * 3.48：原来是裸 module_param_string(0644)。一句
+           *   echo evil > .../parameters/moddir
+           * 就把保护目标换成 /data/adb/modules/evil，fontpkg 当场不受保护。
+           * 现在加写闸 + 字符集校验：只允许字母数字下划线，杜绝塞路径分隔符。 */
           static char moddir_str[32] = "fontpkg";
-          module_param_string(moddir, moddir_str, sizeof(moddir_str), 0644);
-          MODULE_PARM_DESC(moddir, "module directory name under /data/adb/modules");
-
+          
+          static int moddir_set(const char *val, const struct kernel_param *kp)
+          {
+          	size_t n, i;
+          
+          	(void)kp;
+          	if (!val)
+          		return -EINVAL;
+          	if (!guard_write_allowed())
+          		return -EPERM;
+          
+          	n = strnlen(val, sizeof(moddir_str));
+          	while (n && (val[n - 1] == '\n' || val[n - 1] == '\r'))
+          		n--;
+          	if (!n || n >= sizeof(moddir_str))
+          		return -EINVAL;
+          
+          	for (i = 0; i < n; i++) {
+          		char c = val[i];
+          
+          		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          		      (c >= '0' && c <= '9') || c == '_'))
+          			return -EINVAL;
+          	}
+          	memcpy(moddir_str, val, n);
+          	moddir_str[n] = 0;
+          	return 0;
+          }
+          
+          static int moddir_get(char *buf, const struct kernel_param *kp)
+          {
+          	(void)kp;
+          	return scnprintf(buf, PAGE_SIZE, "%s\n", moddir_str);
+          }
+          
+          static const struct kernel_param_ops moddir_ops = {
+          	.set = moddir_set,
+          	.get = moddir_get,
+          };
+          module_param_cb(moddir, &moddir_ops, NULL, 0644);
+          MODULE_PARM_DESC(moddir, "module directory name under /data/adb/modules (afd only)");
+          
           /*
            * 第 7/8 路的临时放行开关。卸载、覆盖安装这类"正常地删自己目录"的动作
            * 必须能过，否则模块自己卸不掉。脚本里先 echo 1 再删；重启后 ko 重新
@@ -1045,7 +1089,7 @@ jobs:
           static uint bypass;
           module_param_cb(bypass, &af_guarded_ops, &bypass, 0644);
           MODULE_PARM_DESC(bypass, "1 = let the module dir be unlinked/renamed (uninstall path)");
-
+          
           /*
            * 自检开关与动作。声明放在这里而不是跟 selfcheck 代码放一起，是因为
            * status_get() 在文件前部就要读它们，C 不允许先用后声明。
@@ -1053,18 +1097,18 @@ jobs:
           static uint armed;
           static uint tamper_action;
           static atomic_long_t tamper_hits = ATOMIC_LONG_INIT(0);
-
+          
           static int guard_pids[AF_MAX_GUARD];
           static char guard_comm[AF_MAX_GUARD][TASK_COMM_LEN];
           static int guard_pid_cnt;
-
+          
           static struct kprobe kp_sig;
           static struct kprobe kp_nokp;
           static bool sig_ok;
           static bool nokp_ok;
           static atomic_long_t denied_sig = ATOMIC_LONG_INIT(0);
           static atomic_long_t denied_nokp = ATOMIC_LONG_INIT(0);
-
+          
           /* 六路各自的命中计数 */
           static atomic_long_t deny_ro    = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_wr    = ATOMIC_LONG_INIT(0);
@@ -1078,7 +1122,7 @@ jobs:
           static atomic_long_t deny_kd    = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_sbio  = ATOMIC_LONG_INIT(0);
           static atomic_long_t deny_sg    = ATOMIC_LONG_INIT(0);
-
+          
           /* dry-run 判定计数。声明提前，stats_get() 在文件前部就要读，C 不允许先用后声明 */
           static atomic_long_t dry_deny  = ATOMIC_LONG_INIT(0);
           static atomic_long_t dry_allow = ATOMIC_LONG_INIT(0);
@@ -1086,7 +1130,7 @@ jobs:
           static atomic_long_t probe_sbio = ATOMIC_LONG_INIT(0);
           static atomic_long_t probe_bwr  = ATOMIC_LONG_INIT(0);
           static atomic_long_t failsafe_hits = ATOMIC_LONG_INIT(0);
-
+          
           /*
            * 第④道两个挂点的“每次进入”计数。
            *
@@ -1096,13 +1140,13 @@ jobs:
            */
           static atomic_long_t hit_sbio  = ATOMIC_LONG_INIT(0);	/* submit_bio */
           static atomic_long_t hit_sbio2 = ATOMIC_LONG_INIT(0);	/* submit_bio_noacct */
-
+          
           /* 各路 kprobe 的挂载状态，status 参数要读，先声明 */
           static bool bio_ok, bwr_ok, bfa_ok, bpf_ok, sfl_ok;
           static bool sg_ok;
           static bool unl_ok, rmd_ok, rna_ok;
           static bool fmod_ok, imod_ok, dbgw_ok;
-
+          
           /* ---- v3.41 事件环 + PC 改写总开关 ----
            * 内核侧保留最近 16 条拦截事件，afd 读 events 参数取走给面板用。
            * 环形数组：写侧只覆盖自己那一格，读侧容忍撕裂，不加锁。
@@ -1115,30 +1159,32 @@ jobs:
           };
           static struct af_evr af_evr[AF_EVR];
           static atomic_t af_evr_n = ATOMIC_INIT(0);
-
+          
           /* patch_pc=0：全部钩子退回“观测但不动 PC”。真机发现某一路被 ftrace 优化、
            * 改写 pc 无效时用它止损，不用卸模块。 */
           static bool patch_pc = true;
-          module_param(patch_pc, bool, 0644);
+          /* 3.48：原来是裸 module_param。一句 echo 0 > patch_pc 就让 deny_return()
+           * 全部不改 PC，11 路同时失效，而 stats 里的 deny 计数照样涨，看不出异常。 */
+          module_param_cb(patch_pc, &af_guarded_bool_ops, &patch_pc, 0644);
           MODULE_PARM_DESC(patch_pc, "1=allow pc rewrite in deny_return (default), 0=observe only");
-
+          
           static void af_ev_note(void)
           {
           	int i = atomic_inc_return(&af_evr_n) - 1;
           	struct af_evr *e = &af_evr[i & (AF_EVR - 1)];
-
+          
           	e->ts = ktime_get_real_seconds();
           	e->pid = current->pid;
           	strscpy(e->comm, current->comm, sizeof(e->comm));
           }
-
+          
           /* delete_module 拦截（v3.41）：句柄提前声明，routes 参数要读 del_ok */
           static struct kprobe kp_del;
           static bool del_ok;
           static int af_dirs_cnt;
-
+          
           /* ---------------- guard_pids 参数 ---------------- */
-
+          
           /*
            * 名单谁能改。
            *
@@ -1154,13 +1200,13 @@ jobs:
           static bool dname_is(const struct dentry *d, const char *s)
           {
           	size_t n;
-
+          
           	if (!d || !d->d_name.name || !s)
           		return false;
           	n = strlen(s);
           	return (size_t)d->d_name.len == n && !strncmp(d->d_name.name, s, n);
           }
-
+          
           /*
            * 这个进程跑的是不是"本模块的" afd。
            *
@@ -1191,15 +1237,30 @@ jobs:
            */
           static u64 afd_ino;
           static u32 afd_dev;
-
+          
+          static bool task_is_afd(const struct task_struct *t);	/* 定义见下 */
+          
           static int afd_ino_set(const char *val, const struct kernel_param *kp)
           {
           	unsigned int dev = 0;
           	unsigned long long ino = 0;
           	(void)kp;
-
+          
           	if (!val)
           		return -EINVAL;
+          
+          	/*
+          	 * 3.48：afd 身份是整个写闸的根，原来这个参数 0644 且没有任何校验，
+          	 * 一句  echo "0:$(stat -c %i /data/local/tmp/x)" > afd_ino
+          	 * 就把攻击者自己的二进制变成"afd"，selfpin / permit / bypass /
+          	 * route_mask / reg_inode / guard_pids 全部解锁。
+          	 *
+          	 * 自举：afd_ino 还是 0 时，task_is_afd() 会自动退到路径链判据，
+          	 * 所以 afd 第一次登记不受影响。
+          	 */
+          	if (!task_is_afd(current))
+          		return -EPERM;
+          
           	if (!strcmp(val, "clear")) {
           		WRITE_ONCE(afd_ino, 0);
           		WRITE_ONCE(afd_dev, 0);
@@ -1212,13 +1273,13 @@ jobs:
           	pr_info("antiformat: afd identity dev=%u ino=%llu\n", dev, ino);
           	return 0;
           }
-
+          
           static const struct kernel_param_ops afd_ino_ops = {
           	.set = afd_ino_set,
           };
           module_param_cb(afd_ino, &afd_ino_ops, NULL, 0644);
           MODULE_PARM_DESC(afd_ino, "dev:ino of the real afd binary (afd only)");
-
+          
           static bool task_is_afd(const struct task_struct *t)
           {
           	struct file *exe;
@@ -1226,18 +1287,18 @@ jobs:
           	struct inode *ino;
           	size_t mlen = strlen(moddir_str);
           	bool ok = false;
-
+          
           	if (!t || !t->mm)
           		return false;
-
+          
           	/* d_parent 链和 exe_file 都是 rcu 保护的；rcu 可嵌套，
           	 * 调用方（has_live_afd）已经持锁时也不会出问题。 */
           	rcu_read_lock();
-
+          
           	exe = t->mm->exe_file;
           	if (!exe || !exe->f_path.dentry)
           		goto out;
-
+          
           	/* 第一判据：inode。登记过就只认它，路径怎么伪造都没用。
           	   3.47：i_sb 必须判空 —— 卸载中的 inode 会短暂把 i_sb 置 NULL。 */
           	ino = d_backing_inode(exe->f_path.dentry);
@@ -1247,11 +1308,11 @@ jobs:
           		ok = true;
           		goto out;
           	}
-
+          
           	/* 第二判据（兜底）：还没登记时按路径链认，保证 afd 能自己起来 */
           	if (mlen == 0)
           		goto out;
-
+          
           	d = exe->f_path.dentry;		/* afd */
           	if (!dname_is(d, "afd"))
           		goto out;
@@ -1268,13 +1329,13 @@ jobs:
           	d = d->d_parent;		/* adb */
           	if (!dname_is(d, "adb"))
           		goto out;
-
+          
           	ok = true;
           out:
           	rcu_read_unlock();
           	return ok;
           }
-
+          
           /*
            * 名单里是否还有活着的 afd —— 3.47 起已无调用点。
            *
@@ -1286,7 +1347,7 @@ jobs:
           {
           	int cnt = READ_ONCE(guard_pid_cnt);
           	int i;
-
+          
           	/*
           	 * 3.46：三道口子收死。
           	 *
@@ -1298,17 +1359,25 @@ jobs:
           	 * 后果要清楚：afd 彻底起不来时，selfpin 改不动，换 ko 只能重启。
           	 * 这是拿可用性换边界，测试期就已经这么定。
           	 */
+          	/*
+          	 * 3.48：被 ptrace 附加的进程一律不算数。
+          	 * afd 是 root 进程，攻击者也是 root，ptrace 进去之后可以借 afd 的
+          	 * exe_file 身份写全部参数，写闸形同虚设。
+          	 */
+          	if (current->ptrace)
+          		return false;
+          
           	if (task_is_afd(current))
           		return true;
-
+          
           	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
           		if (READ_ONCE(guard_pids[i]) == current->pid)
           			return true;
           	}
-
+          
           	return false;
           }
-
+          
           /*
            * 手写解析：kstrtoint 要求整串都是数字，遇到 ',' 直接 -EINVAL，
            * 所以 "1234,5678" 必须逐段切开再转。
@@ -1320,21 +1389,21 @@ jobs:
           	int n = 0;
           	int i;
           	const char *p = val;
-
+          
           	if (!val)
           		return -EINVAL;
-
+          
           	memset(tmp_comm, 0, sizeof(tmp_comm));
-
+          
           	while (n < AF_MAX_GUARD) {
           		long v = 0;
           		int digits = 0;
-
+          
           		while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\n')
           			p++;
           		if (!*p)
           			break;
-
+          
           		while (*p >= '0' && *p <= '9') {
           			/* 先判断再累乘，避免 long 溢出变成负数绕过下面的检查 */
           			if (v > (INT_MAX - 9) / 10)
@@ -1343,41 +1412,41 @@ jobs:
           			p++;
           			digits++;
           		}
-
+          
           		if (!digits)
           			return -EINVAL;
-
+          
           		/*
           		 * 1 号进程绝不能进名单：拦掉 init 的信号会让系统关不了机、
           		 * 甚至触发 panic 路径异常。pid 0 也不是合法目标。
           		 */
           		if (v <= 1)
           			return -EINVAL;
-
+          
           		tmp[n++] = (int)v;
-
+          
           		if (*p && *p != ',' && *p != ' ' && *p != '\t' && *p != '\n')
           			return -EINVAL;
           	}
-
+          
           	/* 后面还有内容说明超出 16 个，直接拒绝而不是静默截断 */
           	while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\n')
           		p++;
           	if (*p)
           		return -E2BIG;
-
+          
           	/*
           	 * 不允许清空：攻击者拿到 root 后可以先 echo "" 抹掉名单再杀。
           	 */
           	if (n == 0)
           		return -EPERM;
-
+          
           	if (!guard_write_allowed()) {
           		pr_warn_ratelimited("antiformat: guard_pids write denied for pid %d (%s)\n",
           				    current->pid, current->comm);
           		return -EPERM;
           	}
-
+          
           	/*
           	 * 记下进程名作为 pid 复用的二次校验。
           	 * 只看 pid 的话，afd 挂掉后这个 pid 被别的进程拿走，signal hook 会
@@ -1386,7 +1455,7 @@ jobs:
           	for (i = 0; i < n; i++) {
           		struct pid *pid;
           		struct task_struct *tsk;
-
+          
           		rcu_read_lock();
           		pid = find_vpid(tmp[i]);
           		tsk = pid ? pid_task(pid, PIDTYPE_PID) : NULL;
@@ -1394,7 +1463,7 @@ jobs:
           			memcpy(tmp_comm[i], tsk->comm, TASK_COMM_LEN);
           		rcu_read_unlock();
           	}
-
+          
           	/* 先写元素，wmb 之后才发布 cnt，避免读侧看到新 cnt 配旧元素 */
           	for (i = 0; i < n; i++) {
           		WRITE_ONCE(guard_pids[i], tmp[i]);
@@ -1402,33 +1471,33 @@ jobs:
           	}
           	smp_wmb();
           	WRITE_ONCE(guard_pid_cnt, n);
-
+          
           	return 0;
           }
-
+          
           static int guard_pids_get(char *buf, const struct kernel_param *kp)
           {
           	int len = 0;
           	int i;
           	int cnt = READ_ONCE(guard_pid_cnt);
-
+          
           	if (!cnt)
           		return scnprintf(buf, PAGE_SIZE, "\n");
-
+          
           	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++)
           		len += scnprintf(buf + len, PAGE_SIZE - len, "%s%d",
           				 i ? "," : "", READ_ONCE(guard_pids[i]));
           	len += scnprintf(buf + len, PAGE_SIZE - len, "\n");
           	return len;
           }
-
+          
           static const struct kernel_param_ops guard_pids_ops = {
           	.set = guard_pids_set,
           	.get = guard_pids_get,
           };
           module_param_cb(guard_pids, &guard_pids_ops, NULL, 0644);
           MODULE_PARM_DESC(guard_pids, "pids that cannot be killed, e.g. 1234,5678");
-
+          
           static int status_get(char *buf, const struct kernel_param *kp)
           {
           	return scnprintf(buf, PAGE_SIZE,
@@ -1453,13 +1522,13 @@ jobs:
           			    手动 insmod 后就是这种状态，面板据此提示"身份降级" */
           			 (unsigned long long)READ_ONCE(afd_ino));
           }
-
+          
           static const struct kernel_param_ops status_ops = {
           	.get = status_get,
           };
           module_param_cb(status, &status_ops, NULL, 0444);
           MODULE_PARM_DESC(status, "hook state and deny counters (read only)");
-
+          
           /* 各路命中计数，面板直接读 */
           static int stats_get(char *buf, const struct kernel_param *kp)
           {
@@ -1486,37 +1555,37 @@ jobs:
           			 atomic_long_read(&failsafe_hits),
           			 READ_ONCE(patch_pc), atomic_read(&af_evr_n));
           }
-
+          
           static const struct kernel_param_ops stats_ops = {
           	.get = stats_get,
           };
           module_param_cb(stats, &stats_ops, NULL, 0444);
           MODULE_PARM_DESC(stats, "per-route deny counters (read only)");
-
+          
           static int events_get(char *buf, const struct kernel_param *kp)
           {
           	int total = atomic_read(&af_evr_n);
           	int n = total > AF_EVR ? AF_EVR : total;
           	int i, len = 0;
-
+          
           	(void)kp;
           	len += scnprintf(buf + len, PAGE_SIZE - len, "total=%d\n", total);
           	for (i = 0; i < n; i++) {
           		int k = (total - 1 - i) & (AF_EVR - 1);
           		struct af_evr *e = &af_evr[k];
-
+          
           		len += scnprintf(buf + len, PAGE_SIZE - len, "%lu %d %s\n",
           				 e->ts, e->pid, e->comm);
           	}
           	return len;
           }
-
+          
           static const struct kernel_param_ops events_ops = {
           	.get = events_get,
           };
           module_param_cb(events, &events_ops, NULL, 0444);
           MODULE_PARM_DESC(events, "last 16 deny events (read only)");
-
+          
           static int routes_get(char *buf, const struct kernel_param *kp)
           {
           	(void)kp;
@@ -1532,38 +1601,38 @@ jobs:
           			 bio_ok, bwr_ok, bio_ok, bpf_ok, sfl_ok, bfa_ok,
           			 unl_ok, rna_ok, fmod_ok, imod_ok, del_ok);
           }
-
+          
           static const struct kernel_param_ops routes_ops = {
           	.get = routes_get,
           };
           module_param_cb(routes, &routes_ops, NULL, 0444);
           MODULE_PARM_DESC(routes, "route bit to hook mapping (read only)");
-
+          
           static int af_guarded(int nr, const struct task_struct *t)
           {
           	int cnt = READ_ONCE(guard_pid_cnt);
           	int i;
-
+          
           	if (cnt <= 0)
           		return 0;
-
+          
           	smp_rmb();
-
+          
           	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
           		if (nr != READ_ONCE(guard_pids[i]))
           			continue;
-
+          
           		/* 记了进程名就再对一次，防止 pid 被复用后误拦无关进程 */
           		if (!guard_comm[i][0])
           			return 1;
           		if (t && !strncmp(t->comm, guard_comm[i], TASK_COMM_LEN))
           			return 1;
-
+          
           		return 0;
           	}
           	return 0;
           }
-
+          
           /*
            * 只拦"有人要主动杀进程"会用到的那几个信号。
            *
@@ -1586,16 +1655,16 @@ jobs:
           		return false;
           	}
           }
-
+          
           /* ---------------- 拦 rmmod ----------------
            *
            * selfpin 用 try_module_get() 把 refcnt 顶到 1，内核 delete_module() 自己
            * 就返回 -EBUSY，不需要任何 hook 介入。Android 内核也没开
            * CONFIG_MODULE_FORCE_UNLOAD，rmmod -f 同样过不去。
            */
-
+          
           /* ---------------- 拦信号 ---------------- */
-
+          
           /*
            * 防雪崩闸门。
            *
@@ -1609,7 +1678,7 @@ jobs:
            */
           static atomic_t sig_hits = ATOMIC_INIT(0);
           static unsigned long sig_hits_ts;
-
+          
           static bool sig_storm(void)
           {
           	if (time_after(jiffies, READ_ONCE(sig_hits_ts) + HZ)) {
@@ -1618,7 +1687,7 @@ jobs:
           	}
           	return atomic_inc_return(&sig_hits) > 50000;
           }
-
+          
           /*
            * 置返回值并把 PC 指回 LR，函数体一行不执行。
            *
@@ -1642,18 +1711,18 @@ jobs:
           static bool deny_return(struct pt_regs *regs, long ret)
           {
           	unsigned long lr = regs->regs[30];
-
+          
           	if (!READ_ONCE(patch_pc))
           		return false;
           	if ((lr >> 48) != 0xffffUL || (lr & 0x3))
           		return false;
-
+          
           	regs->regs[0] = (unsigned long)ret;
           	regs->pc = lr;
           	af_ev_note();
           	return true;
           }
-
+          
           /*
            * __arm64_sys_xxx(const struct pt_regs *regs) 形式的 syscall 包装函数，
            * 入口处 x0 是"用户寄存器快照"的地址，真正的 syscall 参数在那个结构里，
@@ -1670,7 +1739,7 @@ jobs:
           static unsigned long af_sysarg(struct pt_regs *regs, int n)
           {
           	unsigned long p, v = 0;
-
+          
           	if (n < 0 || n > 5)
           		return 0;
           	p = regs->regs[0];
@@ -1682,7 +1751,7 @@ jobs:
           		return 0;
           	return v;
           }
-
+          
           /*
            * int group_send_sig_info(int sig, struct kernel_siginfo *info,
            *                         struct task_struct *p, enum pid_type type)
@@ -1693,22 +1762,22 @@ jobs:
           	struct task_struct *t;
           	int sig;
           	int nr;
-
+          
           	t = (struct task_struct *)regs->regs[2];
           	if (!t)
           		return 0;
-
+          
           	if (!READ_ONCE(guard_pid_cnt))
           		return 0;
-
+          
           	sig = (int)regs->regs[0];
           	if (!af_sig_blockable(sig))
           		return 0;
-
+          
           	nr = __task_pid_nr_ns(t, PIDTYPE_PID, NULL);
           	if (nr <= 1 || !af_guarded(nr, t))
           		return 0;
-
+          
           	/*
           	 * 自己给自己发信号要放行。
           	 * afd 的 stop / restart 就是 kill(getpid(), SIGKILL) 杀掉自己。
@@ -1716,7 +1785,7 @@ jobs:
           	 */
           	if (current && current->pid == nr)
           		return 0;
-
+          
           	if (sig_storm()) {
           		/*
           		 * 闸门触发后不再"放行"，而是把这次投递改成 SIGCONT。
@@ -1733,7 +1802,7 @@ jobs:
           		atomic_long_inc(&denied_sig);
           		return 0;
           	}
-
+          
           	if (!deny_return(regs, -EPERM))
           		return 0;	/* 跳不了就放过这次投递，不硬拦 */
           	atomic_long_inc(&denied_sig);
@@ -1741,9 +1810,9 @@ jobs:
           			    nr, atomic_long_read(&denied_sig));
           	return 1;
           }
-
+          
           /* ---------------- 挡 kprobe 被整体禁用 ---------------- */
-
+          
           /*
            * echo 0 > /sys/kernel/debug/kprobes/enabled 会 disarm 全部 kprobe，
            * pre_handler 从此不触发，上面两层防护一起失效。
@@ -1758,7 +1827,7 @@ jobs:
           	"write_enabled_file_bool",
           };
           static const char *nokp_active;
-
+          
           /* v3.41：delete_module 显式拦截。
            * __arm64_sys_delete_module 挂不上 kprobe（3.2 已验证），改挂 __se_sys_ / __do_sys_。
            * 只拦自己：模块名不是 af_guard_kmod 一律放行；selfpin=0 也放行（保证永远可卸）。 */
@@ -1766,7 +1835,7 @@ jobs:
           {
           	char name[64];
           	unsigned long up = regs->regs[0];
-
+          
           	(void)p;
           	if (!READ_ONCE(selfpin))
           		return 0;
@@ -1784,7 +1853,7 @@ jobs:
           			    name, current->pid);
           	return 1;
           }
-
+          
           static int nokp_pre(struct kprobe *p, struct pt_regs *regs)
           {
           	if (!deny_return(regs, -EPERM))
@@ -1794,9 +1863,9 @@ jobs:
           			    atomic_long_read(&denied_nokp));
           	return 1;
           }
-
+          
           /* ================= 六路块设备防护 ================= */
-
+          
           /*
            * 同步阻断闸门。
            *
@@ -1809,7 +1878,7 @@ jobs:
            */
           static atomic_t deny_hits = ATOMIC_INIT(0);
           static unsigned long deny_ts;
-
+          
           static bool deny_storm(void)
           {
           	if (time_after(jiffies, READ_ONCE(deny_ts) + HZ)) {
@@ -1819,7 +1888,7 @@ jobs:
           	atomic_inc(&deny_hits);
           	return false;   /* never pass through: log flood beats a write window */
           }
-
+          
           /* ===================== v3.20-probe：纯观测 =====================
            *
            * 这一版不加任何拦截，只回答三个问题：
@@ -1831,11 +1900,11 @@ jobs:
            *     su -c "dmesg | grep afprobe"
            * 探针不加入 af_hook_tab，注册失败也只是少一条数据，不会触发 tamper 自检。
            */
-
+          
           static bool inp_ok;
           static bool sbio_ok;
           static bool sbio2_ok;
-
+          
           /* ---------------- dry-run 判定层（只判不拦） ----------------
            *
            * 白名单三个 dev_t 来自实机 ls -l：
@@ -1860,19 +1929,84 @@ jobs:
            * 三者的 major 不一样，这条是理解下面所有判据的前提。
            */
           static dev_t af_whole_dev = MKDEV(8, 32);
+          
+          /*
+           * 3.48：虚拟设备信任窗口。
+           *
+           * 以前 dm- / loop / md 只要前缀对上就放行，等于给了一条免费通道：
+           *   dmsetup create evil --table "0 1048576 linear /dev/block/sdc 0"
+           *   dd if=/dev/zero of=/dev/block/dm-0
+           * dm-0 是 major 253，af_classify() 判 OTHER 放行，bio 层又因为
+           * MAJOR != 8 直接返回，四层防护一个都不触发。
+           *
+           * 现在只信任开机窗口内出现的虚拟设备。窗口之后新建的一律按受保护处理，
+           * 格机脚本要么在开机 180 秒内跑完（这个窗口是给 vold 建 FBE 卷用的），
+           * 要么就写不进去。
+           */
+          #define AF_VIRT_WINDOW_SECS	180
+          #define AF_VIRT_MAX		64
+          
+          static unsigned long af_virt_deadline;
+          static u32 af_virt_ids[AF_VIRT_MAX];
+          static int af_virt_cnt;
+          static DEFINE_SPINLOCK(af_virt_lock);
+          
+          static bool af_virt_trusted(void)
+          {
+          	return time_before(jiffies, READ_ONCE(af_virt_deadline));
+          }
+          
+          /* 窗口内第一次见到的虚拟设备登记进来；窗口外只认表里已有的 */
+          static bool af_virt_learn(u32 dev)
+          {
+          	unsigned long flags;
+          	int i;
+          	bool ok = false;
+          
+          	spin_lock_irqsave(&af_virt_lock, flags);
+          	for (i = 0; i < af_virt_cnt; i++) {
+          		if (af_virt_ids[i] == dev) {
+          			ok = true;
+          			break;
+          		}
+          	}
+          	if (!ok && af_virt_cnt < AF_VIRT_MAX) {
+          		af_virt_ids[af_virt_cnt++] = dev;
+          		ok = true;
+          	}
+          	spin_unlock_irqrestore(&af_virt_lock, flags);
+          	return ok;
+          }
+          
+          static bool af_virt_known(u32 dev)
+          {
+          	unsigned long flags;
+          	int i;
+          	bool ok = false;
+          
+          	spin_lock_irqsave(&af_virt_lock, flags);
+          	for (i = 0; i < af_virt_cnt; i++) {
+          		if (af_virt_ids[i] == dev) {
+          			ok = true;
+          			break;
+          		}
+          	}
+          	spin_unlock_irqrestore(&af_virt_lock, flags);
+          	return ok;
+          }
           static const dev_t af_allow_dev[] = {
           	MKDEV(259, 79),	/* userdata    sdc95 */
           	MKDEV(259, 4),	/* metadata    sdc20 */
           	MKDEV(259, 77),	/* hybridswap  sdc93 */
           };
-
+          
           enum { AFV_ALLOW, AFV_PART, AFV_WHOLE, AFV_OTHER };
           static const char *const afv_name[] = { "allow", "part", "whole", "other" };
-
+          
           static int af_classify(dev_t dev)
           {
           	int i;
-
+          
           	if (dev == af_whole_dev)
           		return AFV_WHOLE;
           	for (i = 0; i < (int)ARRAY_SIZE(af_allow_dev); i++)
@@ -1880,16 +2014,32 @@ jobs:
           			return AFV_ALLOW;
           	if (MAJOR(dev) == 8 || MAJOR(dev) == 259)
           		return AFV_PART;
-          	return AFV_OTHER;
+          
+          	/* zram 是纯内存，不映射任何物理分区，永远放行 */
+          	if (MAJOR(dev) == 252)
+          		return AFV_OTHER;
+          
+          	/* SD 卡 / eMMC 外置卡不参与引导，放行 */
+          	if (MAJOR(dev) == 179)
+          		return AFV_OTHER;
+          
+          	/*
+          	 * dm(253) / loop(7) / md(9) / nbd(43) / ram(1)：
+          	 * 窗口内首次出现时登记，之后只认表里的。窗口外新建的一律保护。
+          	 */
+          	if (af_virt_trusted())
+          		return af_virt_learn((u32)dev) ? AFV_OTHER : AFV_PART;
+          
+          	return af_virt_known((u32)dev) ? AFV_OTHER : AFV_PART;
           }
-
+          
           static const char *af_bdev_name(struct block_device *bdev)
           {
           	if (!bdev || !bdev->bd_disk)
           		return "?";
           	return bdev->bd_disk->disk_name;
           }
-
+          
           /*
            * inode_permission(struct mnt_idmap *idmap, struct inode *inode, int mask)
            *   x1 = inode, x2 = mask
@@ -1901,23 +2051,23 @@ jobs:
           	dev_t rdev;
           	int mask = (int)regs->regs[2];
           	int cls;
-
+          
           	if (!inode || !S_ISBLK(inode->i_mode))
           		return 0;
           	if (!(mask & MAY_WRITE))
           		return 0;
-
+          
           	rdev = inode->i_rdev;
           	cls = af_classify(rdev);
           	atomic_long_inc(&probe_inp);
-
+          
           	if (cls == AFV_ALLOW || cls == AFV_OTHER) {
           		atomic_long_inc(&dry_allow);
           		return 0;
           	}
-
+          
           	atomic_long_inc(&dry_deny);
-
+          
           	if (0 && READ_ONCE(enforce)) {
           		if (deny_return(regs, -EACCES)) {
           			pr_info_ratelimited("afdry: inperm %u:%u cls=%s pid=%d comm=%s BLOCKED n=%ld\n",
@@ -1937,14 +2087,14 @@ jobs:
           		pr_warn_ratelimited("afdry: inperm %u:%u deny_return failed, passed\n",
           				    MAJOR(rdev), MINOR(rdev));
           	}
-
+          
           	pr_info_ratelimited("afdry: inperm %u:%u cls=%s pid=%d comm=%s would=DENY n=%ld\n",
           			    MAJOR(rdev), MINOR(rdev), afv_name[cls],
           			    current->pid, current->comm,
           			    atomic_long_read(&dry_deny));
           	return 0;
           }
-
+          
           /* ================= 第 12 路：字符设备 major 21 全封 ================= */
           /*
            * /dev/sgN 是 SCSI generic 字符设备，可以直发 SCSI 命令：
@@ -1970,7 +2120,7 @@ jobs:
           	struct inode *inode = (struct inode *)regs->regs[0];
           	dev_t rdev;
           	(void)p;
-
+          
           	if (!(READ_ONCE(route_mask) & 0x400))
           		return 0;
           	if (!inode || !S_ISCHR(inode->i_mode))
@@ -1980,7 +2130,7 @@ jobs:
           		return 0;
           	if (READ_ONCE(bypass))
           		return 0;
-
+          
           	if (!READ_ONCE(enforce)) {
           		atomic_long_inc(&dry_deny);
           		pr_info_ratelimited("afdry: chrdev_open %u:%u pid=%d comm=%s would=DENY\n",
@@ -1998,7 +2148,7 @@ jobs:
           			    atomic_long_read(&deny_sg));
           	return 1;
           }
-
+          
           /*
            * submit_bio(struct bio *bio)
            *   x0 = bio
@@ -2025,32 +2175,32 @@ jobs:
           	struct irq_work work;
           	struct bio *bio;
           };
-
+          
           static void af_endio_worker(struct irq_work *w)
           {
           	struct af_endio_w *ew = container_of(w, struct af_endio_w, work);
           	struct bio *bio = ew->bio;
-
+          
           	kfree(ew);
           	bio->bi_status = BLK_STS_IOERR;
           	bio_endio(bio);
           }
-
+          
           static void af_kill_bio(struct bio *bio)
           {
           	struct af_endio_w *ew = kmalloc(sizeof(*ew), GFP_ATOMIC);
-
+          
           	if (ew) {
           		ew->bio = bio;
           		init_irq_work(&ew->work, af_endio_worker);
           		irq_work_queue(&ew->work);
           		return;
           	}
-
+          
           	bio->bi_status = BLK_STS_IOERR;
           	bio_endio(bio);
           }
-
+          
           /*
            * 第④道的判定主体，两层挂点共用。
            *
@@ -2061,27 +2211,54 @@ jobs:
           /* 3.46：区间表定义在参数区，这里先声明，免得 af_sbio_check 前向引用 */
           static bool af_sec_armed(void);
           static bool af_sector_hit(u32 dev, u64 sec, u64 cnt);
-
+          
           static int af_sbio_check(struct pt_regs *regs, const char *tag, atomic_long_t *hit)
           {
           	struct bio *bio = (struct bio *)regs->regs[0];
           	struct block_device *bdev;
           	unsigned int op;
-
+          
           	if (!bio)
           		return 0;
-
+          
           	/* 活性计数放最前面，跟判定无关：只要函数被调用就 +1 */
           	atomic_long_inc(hit);
-
+          
           	op = bio_op(bio);
-          	if (!op_is_write(op))
-          		return 0;
-
+          
+          	/*
+          	 * 3.48：zone 类命令 op_is_write() 判不到，单独按写处理；
+          	 * REQ_OP_DRV_IN/OUT 是驱动私有命令，之前落到 default 直接放行，
+          	 * 等于给"用私有 opcode 绕开检查"留了口子，现在一律拒。
+          	 */
+          	switch (op) {
+          	case REQ_OP_ZONE_RESET:
+          	case REQ_OP_ZONE_RESET_ALL:
+          	case REQ_OP_ZONE_OPEN:
+          	case REQ_OP_ZONE_CLOSE:
+          	case REQ_OP_ZONE_FINISH:
+          	case REQ_OP_ZONE_APPEND:
+          		break;		/* 按写处理，往下走 */
+          	case REQ_OP_DRV_IN:
+          	case REQ_OP_DRV_OUT:
+          		atomic_long_inc(&dry_deny);
+          		pr_info_ratelimited("antiformat: DRV op refused op=%u pid=%d comm=%s\n",
+          				    op, current->pid, current->comm);
+          		if (!READ_ONCE(enforce))
+          			return 0;
+          		if (!deny_return(regs, -EPERM))
+          			return 0;
+          		return 1;
+          	default:
+          		if (!op_is_write(op))
+          			return 0;
+          		break;
+          	}
+          
           	bdev = bio->bi_bdev;
           	if (!bdev)
           		return 0;
-
+          
           	/*
           	 * 3.47：区间表优先。命中就拒，不命中才往下走"整盘"判定。
           	 * 传扇区数而不是只看起点 —— 长写覆盖到表内也要拒。
@@ -2107,12 +2284,12 @@ jobs:
           				    current->pid, current->comm);
           		return 0;
           	}
-
+          
           	if (bdev->bd_partno != 0 || MAJOR(bdev->bd_dev) != 8)
           		return 0;	/* 分区或 dm，正常业务 */
-
+          
           	atomic_long_inc(&probe_sbio);
-
+          
           	if (!READ_ONCE(enforce)) {
           		atomic_long_inc(&dry_deny);
           		pr_info_ratelimited("afdry: sbio[%s] WHOLE %u:%u part=%u dev=%s op=%u sect=%llu pid=%d comm=%s would=DENY n=%ld\n",
@@ -2124,7 +2301,7 @@ jobs:
           				    atomic_long_read(&dry_deny));
           		return 0;
           	}
-
+          
           	/*
           	 * 真拦：让 bio 以 BLK_STS_IOERR 完结，再让 kprobe 吃掉原函数。
           	 * 少了 endio，上层（fsync / 提交者）永远等不到完成，整条内核线程
@@ -2147,7 +2324,7 @@ jobs:
           		pr_warn_ratelimited("antiformat: %s deny_return failed, passed\n", tag);
           		return 0;
           	}
-
+          
           	af_kill_bio(bio);
           	atomic_long_inc(&deny_sbio);
           	pr_warn_ratelimited("antiformat: WHOLE disk write killed at %s dev=%s op=%u sect=%llu pid=%d comm=%s total=%ld\n",
@@ -2157,19 +2334,19 @@ jobs:
           			    atomic_long_read(&deny_sbio));
           	return 1;
           }
-
+          
           static int __maybe_unused pre_sbio(struct kprobe *p, struct pt_regs *regs)
           {
           	(void)p;
           	return af_sbio_check(regs, "submit_bio", &hit_sbio);
           }
-
+          
           static int pre_sbio2(struct kprobe *p, struct pt_regs *regs)
           {
           	(void)p;
           	return af_sbio_check(regs, "noacct", &hit_sbio2);
           }
-
+          
           /* 块设备 ioctl cmd 取值 */
           #define AF_BLKROSET     0x125Du
           #define AF_BLKDISCARD   0x1277u
@@ -2177,19 +2354,19 @@ jobs:
           #define AF_BLKZEROOUT   0x127Fu
           #define AF_BLKPG        0x1269u
           #define AF_BLKRRPART    0x125Fu	/* 重读分区表，不改数据，但会清掉内核缓存的分区视图 */
-
+          
           /* fallocate mode 里唯一会改盘上内容的两位 */
           #define AF_PUNCH_HOLE   0x02
           #define AF_ZERO_RANGE   0x10
-
+          
           /* bpf() 里能摘掉探针的两条命令 */
           #define AF_BPF_LINK_DETACH 32
           #define AF_BPF_LINK_UPDATE 29
-
+          
           /* FS_IOC_SETFLAGS 与不可变位 */
           #define AF_FS_IOC_SETFLAGS 0x40086602u
           #define AF_FS_IMMUTABLE    0x00000010
-
+          
           /*
            * 第 1 路 + 第 3 路：blkdev_ioctl
            *
@@ -2207,10 +2384,10 @@ jobs:
           	dev_t bindev;
           	int bcls;
           	int val;
-
+          
           	if (!(READ_ONCE(route_mask) & 0x5))
           		return 0;
-
+          
           	/*
           	 * x0 恒为 bdev：4 参是 (bdev, mode, cmd, arg)，3 参是 (bdev, cmd, arg)。
           	 * discard/zeroout 必须按分区白名单放行，否则 vold 的 fstrim 打
@@ -2219,7 +2396,7 @@ jobs:
           	bdev = (struct block_device *)regs->regs[0];
           	bindev = (bdev && bdev->bd_disk) ? READ_ONCE(bdev->bd_dev) : 0;
           	bcls = bindev ? af_classify(bindev) : AFV_OTHER;
-
+          
           	if (regs->regs[2] <= 0xffff) {
           		cmd = regs->regs[2];
           		arg = regs->regs[3];
@@ -2227,7 +2404,7 @@ jobs:
           		cmd = regs->regs[1];
           		arg = regs->regs[2];
           	}
-
+          
           	switch (cmd) {
           	case AF_BLKROSET: {
           		if (!(READ_ONCE(route_mask) & 0x1))
@@ -2242,7 +2419,7 @@ jobs:
           			return 0;
           		if (val != 0)
           			return 0;
-
+          
           		if (deny_storm()) {
           			pr_warn_ratelimited("antiformat: storm, blkroset pass-through\n");
           			return 0;
@@ -2258,7 +2435,7 @@ jobs:
           				    atomic_long_read(&deny_ro));
           		return 1;
           	}
-
+          
           	case AF_BLKDISCARD:
           	case AF_BLKSECDISCARD:
           	case AF_BLKZEROOUT:
@@ -2282,12 +2459,12 @@ jobs:
           				    cmd, current->pid, current->comm,
           				    atomic_long_read(&deny_wipe));
           		return 1;
-
+          
           	default:
           		return 0;
           	}
           }
-
+          
           /*
            * 第 2 路：blkdev_write_iter
            *
@@ -2310,15 +2487,15 @@ jobs:
           	struct file *f;
           	dev_t d;
           	int cls;
-
+          
           	/* 3.47：route_mask bit1 的检查下移到整盘判定之前。
           	   以前它挡在函数入口，把下面的区间表判定一起关掉了 ——
           	   也就是说摘掉 bit1 就能让扇区表失效。 */
-
+          
           	f = iocb ? iocb->ki_filp : NULL;
           	if (!f || !f->f_inode)
           		return 0;
-
+          
           	/*
           	 * 取 dev_t 走 bd_dev：
           	 *   f->f_inode 是 devtmpfs 的节点 inode，它的 i_rdev 就是设备号，
@@ -2333,13 +2510,13 @@ jobs:
           	d = 0;
           	if (f->f_mapping && f->f_mapping->host) {
           		struct block_device *bd = I_BDEV(f->f_mapping->host);
-
+          
           		if (bd && bd->bd_dev)
           			d = bd->bd_dev;
           	}
           	if (!d)
           		d = f->f_inode->i_rdev;
-
+          
           	/*
           	 * 3.46：区间表在写路径上的落点。
           	 *
@@ -2361,10 +2538,10 @@ jobs:
           		struct iov_iter *from = (struct iov_iter *)regs->regs[1];
           		u64 sec = (u64)iocb->ki_pos >> 9;
           		u64 cnt = from ? ((u64)iov_iter_count(from) + 511) >> 9 : 1;
-
+          
           		if (!cnt)
           			cnt = 1;
-
+          
           		if (af_sector_hit((u32)d, sec, cnt)) {
           			atomic_long_inc(&deny_wr);
           			pr_info_ratelimited("antiformat: sector hit dev=%u:%u sec=%llu pid %d (%s) total %ld\n",
@@ -2377,25 +2554,25 @@ jobs:
           			return 0;
           		}
           	}
-
+          
           	/* 3.47：bit1 只管"裸块写整盘判定"，区间表已在上面独立判过 */
           	if (!(READ_ONCE(route_mask) & 0x2))
           		return 0;
-
+          
           	cls = af_classify(d);
           	if (cls == AFV_ALLOW || cls == AFV_OTHER)
           		return 0;
-
+          
           	atomic_long_inc(&probe_bwr);
-
+          
           	if (!READ_ONCE(enforce))
           		return 0;
-
+          
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, blk write pass-through\n");
           		return 0;
           	}
-
+          
           	if (!deny_return(regs, -EPERM)) {
           		pr_warn_ratelimited("antiformat: deny unsupported (bwrite) pid %d\n",
           				    current->pid);
@@ -2407,7 +2584,7 @@ jobs:
           			    afv_name[cls], atomic_long_read(&deny_wr));
           	return 1;
           }
-
+          
           /*
            * 第 6 路：blkdev_fallocate
            *
@@ -2423,25 +2600,25 @@ jobs:
           static int pre_bfalloc(struct kprobe *p, struct pt_regs *regs)
           {
           	int mode = (int)regs->regs[1];
-
+          
           	if (!(READ_ONCE(route_mask) & 0x20))
           		return 0;
-
+          
           	if (!(mode & (AF_PUNCH_HOLE | AF_ZERO_RANGE)))
           		return 0;
-
+          
           	/*
           	 * v3.35：补 enforce 闸。原来这一路不看 enforce，dry 模式下照样拦，
           	 * 和其余各路"enforce=0 只观察不拦"的语义不一致，会让干跑观察失真。
           	 */
           	if (!READ_ONCE(enforce))
           		return 0;
-
+          
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, fallocate pass-through\n");
           		return 0;
           	}
-
+          
           	if (!deny_return(regs, -EPERM)) {
           		pr_warn_ratelimited("antiformat: deny unsupported (fallocate) pid %d\n",
           				    current->pid);
@@ -2453,7 +2630,7 @@ jobs:
           			    atomic_long_read(&deny_fa));
           	return 1;
           }
-
+          
           /*
            * 第 4 路：__sys_bpf
            *
@@ -2470,18 +2647,18 @@ jobs:
           static int pre_bsys(struct kprobe *p, struct pt_regs *regs)
           {
           	unsigned long cmd = regs->regs[0];
-
+          
           	if (!(READ_ONCE(route_mask) & 0x8))
           		return 0;
-
+          
           	if (cmd != AF_BPF_LINK_DETACH && cmd != AF_BPF_LINK_UPDATE)
           		return 0;
-
+          
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, bpf pass-through\n");
           		return 0;
           	}
-
+          
           	if (!deny_return(regs, -EPERM)) {
           		pr_warn_ratelimited("antiformat: deny unsupported (bpf) pid %d\n",
           				    current->pid);
@@ -2493,7 +2670,7 @@ jobs:
           			    atomic_long_read(&deny_bpf));
           	return 1;
           }
-
+          
           /*
            * 第 5 路：do_vfs_ioctl + FS_IOC_SETFLAGS
            *
@@ -2511,7 +2688,7 @@ jobs:
            * 名字不变。
            */
           /* ================= inode 登记表 + 临时许可窗口 ================= */
-
+          
           /*
            * 为什么不能只靠"文件在 allow 目录"：攻击者把 ko cp 进去，路径就合法了。
            * 目录只是落脚点，真正的凭据是 inode。
@@ -2526,7 +2703,7 @@ jobs:
            * 写 clear 清空，afd 启动时按清单重新灌一遍。
            */
           #define AF_INO_SLOTS	32
-
+          
           struct af_ino_ent {
           	u32	dev;
           	u64	ino;
@@ -2535,10 +2712,10 @@ jobs:
           	long	ctime_ns;
           	bool	used;
           };
-
+          
           static struct af_ino_ent af_inos[AF_INO_SLOTS];
           static DEFINE_SPINLOCK(af_ino_lock);
-
+          
           static bool af_inode_allowed(const struct file *f)
           {
           	const struct inode *in;
@@ -2546,13 +2723,13 @@ jobs:
           	unsigned long flags;
           	int i;
           	bool ok = false;
-
+          
           	if (!f || !f->f_inode)
           		return false;
-
+          
           	in = f->f_inode;
           	cts = inode_get_ctime(in);
-
+          
           	spin_lock_irqsave(&af_ino_lock, flags);
           	for (i = 0; i < AF_INO_SLOTS; i++) {
           		if (!af_inos[i].used)
@@ -2570,10 +2747,10 @@ jobs:
           		break;
           	}
           	spin_unlock_irqrestore(&af_ino_lock, flags);
-
+          
           	return ok;
           }
-
+          
           /*
            * 临时许可窗口：afd 跑受信脚本时开一次，脚本结束立刻关。
            * 只放开"加载模块"和"清 immutable"两条路，删除和改名始终拦着，
@@ -2581,51 +2758,91 @@ jobs:
            */
           static unsigned long permit_until;
           static unsigned long permit_arg;
-
+          static pid_t permit_owner;
+          
+          /*
+           * 3.48：窗口绑进程树。
+           *
+           * 原来 permit 是纯时间窗，开窗那几秒里任何进程都能 insmod、都能
+           * chattr -i，不只是 afd 正在跑的那个脚本。攻击者蹲到窗口开着就够。
+           *
+           * 现在记下开窗者的 pid，只有它和它的后代能享受窗口。afd 的 cmd_run
+           * 是 fork + execl，不断链；脚本里再 fork 也在树上。
+           */
           static bool af_permit(void)
           {
           	unsigned long u = READ_ONCE(permit_until);
-
-          	return u && time_before(jiffies, u);
+          	pid_t owner;
+          	struct task_struct *t;
+          	int depth;
+          	bool ok = false;
+          
+          	if (!u || !time_before(jiffies, u))
+          		return false;
+          
+          	owner = READ_ONCE(permit_owner);
+          	if (!owner)
+          		return false;
+          
+          	rcu_read_lock();
+          	t = current;
+          	for (depth = 0; t && depth < 16; depth++) {
+          		if (task_pid_nr(t) == owner) {
+          			ok = true;
+          			break;
+          		}
+          		t = rcu_dereference(t->real_parent);
+          	}
+          	rcu_read_unlock();
+          	return ok;
           }
-
+          
           static int af_permit_set(const char *val, const struct kernel_param *kp)
           {
           	unsigned int sec = 0;
           	int r;
-
+          
           	(void)kp;
           	r = kstrtouint(val, 10, &sec);
           	if (r)
           		return r;
-          	if (!sec)
+          
+          	/* 3.48：原来是裸参数。一句 echo 999999 > permit 就是永久放行窗口，
+          	 * 不需要冒充 afd，不需要任何别的条件。 */
+          	if (!guard_write_allowed())
+          		return -EPERM;
+          
+          	if (!sec) {
           		WRITE_ONCE(permit_until, 0);
-          	else
+          		WRITE_ONCE(permit_owner, 0);
+          	} else {
           		WRITE_ONCE(permit_until, jiffies + (unsigned long)sec * HZ);
-
+          		WRITE_ONCE(permit_owner, current->pid);
+          	}
+          
           	return 0;
           }
-
+          
           static int af_permit_get(char *buf, const struct kernel_param *kp)
           {
           	unsigned long u = READ_ONCE(permit_until);
           	long left = 0;
-
+          
           	(void)kp;
           	if (u && time_before(jiffies, u))
           		left = (long)((u - jiffies) / HZ) + 1;
-
+          
           	return scnprintf(buf, PAGE_SIZE, "%ld\n", left);
           }
-
+          
           static const struct kernel_param_ops permit_ops = {
           	.set = af_permit_set,
           	.get = af_permit_get,
           };
-
+          
           module_param_cb(permit, &permit_ops, &permit_arg, 0644);
           MODULE_PARM_DESC(permit, "write seconds to open a temporary load window");
-
+          
           static int af_ino_param_set(const char *val, const struct kernel_param *kp)
           {
           	unsigned long long v[5];
@@ -2633,16 +2850,22 @@ jobs:
           	char *p;
           	unsigned long flags;
           	int i, slot = -1;
-
+          
           	(void)kp;
-
+          
+          	/* 3.48：这是 KO 加载白名单的登记口，原来完全没有闸。
+          	 * 攻击者 stat 出自己的 ko，把 dev:ino:size:ctime 写进来，
+          	 * 再 insmod 就过了 —— 不用开窗口，也不用冒充 afd。 */
+          	if (!guard_write_allowed())
+          		return -EPERM;
+          
           	if (!strncmp(val, "clear", 5)) {
           		spin_lock_irqsave(&af_ino_lock, flags);
           		memset(af_inos, 0, sizeof(af_inos));
           		spin_unlock_irqrestore(&af_ino_lock, flags);
           		return 0;
           	}
-
+          
           	for (i = 0; i < 5; i++) {
           		while (*s == ' ' || *s == ':')
           			s++;
@@ -2653,7 +2876,7 @@ jobs:
           			return -EINVAL;
           		s = p;
           	}
-
+          
           	spin_lock_irqsave(&af_ino_lock, flags);
           	for (i = 0; i < AF_INO_SLOTS; i++) {
           		if (af_inos[i].used &&
@@ -2675,15 +2898,15 @@ jobs:
           	af_inos[slot].ctime_ns = (long)v[4];
           	af_inos[slot].used = true;
           	spin_unlock_irqrestore(&af_ino_lock, flags);
-
+          
           	return 0;
           }
-
+          
           static int af_ino_param_get(char *buf, const struct kernel_param *kp)
           {
           	unsigned long flags;
           	int i, n = 0;
-
+          
           	(void)kp;
           	spin_lock_irqsave(&af_ino_lock, flags);
           	for (i = 0; i < AF_INO_SLOTS; i++) {
@@ -2698,27 +2921,27 @@ jobs:
           			       af_inos[i].ctime_ns);
           	}
           	spin_unlock_irqrestore(&af_ino_lock, flags);
-
+          
           	return n;
           }
-
+          
           static const struct kernel_param_ops ino_ops = {
           	.set = af_ino_param_set,
           	.get = af_ino_param_get,
           };
-
+          
           static int ino_arg;
           module_param_cb(reg_inode, &ino_ops, &ino_arg, 0644);
           MODULE_PARM_DESC(reg_inode, "dev:ino:size:ctime_s:ctime_ns or clear");
-
+          
           static bool dentry_in_moddir(const struct dentry *d)
           {
           	int nlen = (int)strlen(moddir_str);
           	int i;
-
+          
           	if (nlen <= 0)
           		return false;
-
+          
           	for (i = 0; i < 4 && d; i++, d = d->d_parent) {
           		if ((int)d->d_name.len == nlen &&
           		    !strncmp(d->d_name.name, moddir_str, nlen))
@@ -2728,11 +2951,11 @@ jobs:
           	}
           	return false;
           }
-
+          
           static bool dentry_in_afdir(const struct dentry *d)
           {
           	int i;
-
+          
           	for (i = 0; i < 4 && d; i++, d = d->d_parent) {
           		if (d->d_name.len == 3 && !strncmp(d->d_name.name, ".af", 3))
           			return true;
@@ -2741,7 +2964,7 @@ jobs:
           	}
           	return false;
           }
-
+          
           static int pre_setflags(struct kprobe *p, struct pt_regs *regs)
           {
           	struct file *filp = (struct file *)regs->regs[0];
@@ -2749,10 +2972,10 @@ jobs:
           	unsigned long arg = regs->regs[3];
           	int flags = 0;
           	bool hit = false;
-
+          
           	if (!(READ_ONCE(route_mask) & 0x10))
           		return 0;
-
+          
           	/* 升级、卸载、reroll 要自己清目录和文件的 immutable，必须先放行 */
           	if (READ_ONCE(bypass))
           		return 0;
@@ -2761,24 +2984,24 @@ jobs:
           	/* afd 自己要给 .af 下的文件打/清 immutable，认它整条路径链 */
           	if (task_is_afd(current))
           		return 0;
-
+          
           	if (cmd != AF_FS_IOC_SETFLAGS)
           		return 0;
-
+          
           	/*
           	 * 只读 4 字节：busybox 的 chattr 传的是 int，读 8 字节会越界到栈上
           	 * 相邻数据，虽然低位判断不受影响，但跨页时 nofault 会失败。
           	 */
           	if (copy_from_user_nofault(&flags, (void __user *)arg, sizeof(flags)))
           		return 0;
-
+          
           	/* 是"加"不可变，放行 */
           	if (flags & AF_FS_IMMUTABLE)
           		return 0;
-
+          
           	if (!filp || !filp->f_path.dentry)
           		return 0;
-
+          
           	rcu_read_lock();
           	hit = dentry_in_moddir(filp->f_path.dentry) ||
           	      dentry_in_afdir(filp->f_path.dentry);
@@ -2797,15 +3020,15 @@ jobs:
           			hit = true;
           	}
           	rcu_read_unlock();
-
+          
           	if (!hit)
           		return 0;
-
+          
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, setflags pass-through\n");
           		return 0;
           	}
-
+          
           	if (!deny_return(regs, -EPERM)) {
           		pr_warn_ratelimited("antiformat: deny unsupported (setflags) pid %d\n",
           				    current->pid);
@@ -2817,7 +3040,7 @@ jobs:
           			    atomic_long_read(&deny_sf));
           	return 1;
           }
-
+          
           /*
            * 第 7/8 路：模块目录自身的防删、防改名
            *
@@ -2847,17 +3070,17 @@ jobs:
           #define AF_MOD_PREFIX "/data/adb/modules/"
           #define AF_AF_PREFIX  "/data/adb/.af"
           #define AF_PATH_MAX   192
-
+          
           static struct file *af_file_from_fd(int fd);	/* 定义见 finit_module 一节 */
-
+          
           /* 段比较：按长度比，避免 path 里的段没有 NUL 结尾 */
           static bool af_seg_eq(const char *s, size_t sl, const char *lit)
           {
           	size_t ll = strlen(lit);
-
+          
           	return sl == ll && !memcmp(s, lit, ll);
           }
-
+          
           /*
            * 逐段判定 path 中是否存在 "a/b" 连续两段。
            *
@@ -2875,15 +3098,15 @@ jobs:
           	size_t segl[16];
           	int n = 0, i;
           	const char *p;
-
+          
           	if (!path || path[0] != '/' || !strstr(path, b))
           		return false;
-
+          
           	p = path;
           	while (*p && n < 16) {
           		const char *s;
           		size_t l;
-
+          
           		while (*p == '/')
           			p++;
           		if (!*p)
@@ -2892,7 +3115,7 @@ jobs:
           		while (*p && *p != '/')
           			p++;
           		l = (size_t)(p - s);
-
+          
           		if (l == 1 && s[0] == '.')
           			continue;
           		if (l == 2 && s[0] == '.' && s[1] == '.') {
@@ -2904,7 +3127,7 @@ jobs:
           		segl[n] = l;
           		n++;
           	}
-
+          
           	for (i = 0; i + 1 < n; i++) {
           		if (af_seg_eq(seg[i], segl[i], a) &&
           		    af_seg_eq(seg[i + 1], segl[i + 1], b))
@@ -2912,23 +3135,23 @@ jobs:
           	}
           	return false;
           }
-
+          
           static bool path_hits_moddir(const char *path)
           {
           	int nlen = (int)strlen(moddir_str);
-
+          
           	if (!path || nlen <= 0)
           		return false;
           	return path_has_pair(path, "modules", moddir_str) ||
           	       path_has_pair(path, "modules_update", moddir_str);
           }
-
+          
           /* .af 目录：清单、备份、白名单、脚本全在这里，删掉等于拆掉整套凭据 */
           static bool path_hits_af(const char *path)
           {
           	return path_has_pair(path, "adb", ".af");
           }
-
+          
           /*
            * 取 dfd 指向的目录 dentry。AT_FDCWD 走 current->fs->pwd（6.5 起 fs_struct
            * 只有一个 struct path pwd，不是旧的 dentry+mnt 两段）。
@@ -2937,7 +3160,7 @@ jobs:
           {
           	struct fs_struct *fs;
           	struct file *f;
-
+          
           	if (dfd == AT_FDCWD) {
           		fs = current->fs;
           		return fs ? fs->pwd.dentry : NULL;
@@ -2947,7 +3170,7 @@ jobs:
           	f = af_file_from_fd(dfd);
           	return f ? f->f_path.dentry : NULL;
           }
-
+          
           /*
            * 从 dentry 向上拼绝对路径，写在 buf 末尾往前填，最多 24 层。
            *
@@ -2960,14 +3183,14 @@ jobs:
           {
           	char *p = buf + len - 1;
           	int depth = 0;
-
+          
           	if (!d || len < 16)
           		return false;
           	*p = 0;
-
+          
           	while (d && depth < 24) {
           		size_t nl = d->d_name.len;
-
+          
           		/* sb 根的名字是 "/"，跳过，上一层的 '/' 已经补过 */
           		if (nl == 1 && d->d_name.name[0] == '/')
           			break;
@@ -2984,13 +3207,13 @@ jobs:
           		d = d->d_parent;
           		depth++;
           	}
-
+          
           	if (p == buf + len - 1)
           		return false;
           	memmove(buf, p, (size_t)(buf + len - 1 - p) + 1);
           	return true;
           }
-
+          
           /*
            * 相对路径解析必须在 rcu 读侧临界区里做（v3.16）。
            *
@@ -3012,13 +3235,13 @@ jobs:
           static bool af_dfd_path(int dfd, char *out, size_t olen)
           {
           	bool ok;
-
+          
           	rcu_read_lock();
           	ok = af_dentry_path(af_dfd_dentry(dfd), out, olen);
           	rcu_read_unlock();
           	return ok;
           }
-
+          
           /*
            * 把 (dfd, name) 拼成绝对路径。绝对路径直接拷，相对路径先解 dfd。
            * 解不出来就返回 false，调用方放行（fail-open：这一档只影响相对路径，
@@ -3027,7 +3250,7 @@ jobs:
           static bool af_full_path(int dfd, const char *nm, char *out, size_t olen)
           {
           	size_t nl, ml;
-
+          
           	if (!nm || !*nm || olen < 16)
           		return false;
           	if (nm[0] == '/') {
@@ -3037,7 +3260,7 @@ jobs:
           		memcpy(out, nm, nl + 1);
           		return true;
           	}
-
+          
           	if (!af_dfd_path(dfd, out, olen))
           		return false;
           	nl = strlen(out);
@@ -3049,7 +3272,7 @@ jobs:
           	memcpy(out + nl, nm, ml + 1);
           	return true;
           }
-
+          
           /* 两个路径任一落在模块目录下就进入拦截；白名单先于匹配 */
           static bool moddir_op_allowed(const char *p1, const char *p2)
           {
@@ -3069,7 +3292,7 @@ jobs:
           	 * 不放行的话脚本层自愈每轮都被 -EPERM，备份永远刷不进去 */
           	{
           		struct task_struct *pp;
-
+          
           		rcu_read_lock();
           		pp = rcu_dereference(current->real_parent);
           		if (pp && task_is_afd(pp)) {
@@ -3083,7 +3306,7 @@ jobs:
           		return true;
           	return false;
           }
-
+          
           /*
            * 控制标记文件（只看 basename）必须永远可删、可改名：
            *   disable —— KSU 禁用 / 音量键 safemode
@@ -3095,14 +3318,14 @@ jobs:
           static bool af_ctl_marker(const char *path)
           {
           	const char *b;
-
+          
           	if (!path)
           		return false;
           	b = strrchr(path, '/');
           	b = b ? b + 1 : path;
           	return !strcmp(b, "disable") || !strcmp(b, "remove") || !strcmp(b, "update");
           }
-
+          
           /*
            * do_unlinkat(int dfd, struct filename *name)
            * do_rmdir  (int dfd, struct filename *name)
@@ -3115,12 +3338,12 @@ jobs:
           	struct filename *nm = (struct filename *)regs->regs[1];
           	char buf[AF_PATH_MAX];
           	const char *path;
-
+          
           	if (!(READ_ONCE(route_mask) & 0x40))
           		return 0;
           	if (!nm || IS_ERR(nm) || !nm->name)
           		return 0;
-
+          
           	if (nm->name[0] == '/') {
           		path = nm->name;
           	} else {
@@ -3128,7 +3351,7 @@ jobs:
           			return 0;
           		path = buf;
           	}
-
+          
           	if (moddir_op_allowed(path, NULL))
           		return 0;
           	if (af_ctl_marker(path))
@@ -3137,7 +3360,7 @@ jobs:
           		pr_warn_ratelimited("antiformat: storm, unlink pass-through\n");
           		return 0;
           	}
-
+          
           	if (!deny_return(regs, -EPERM)) {
           		pr_warn_ratelimited("antiformat: deny unsupported (unlink) pid %d\n",
           				    current->pid);
@@ -3149,7 +3372,7 @@ jobs:
           			    atomic_long_read(&deny_rm));
           	return 1;
           }
-
+          
           /*
            * do_renameat2(int olddfd, struct filename *from, int newdfd,
            *              struct filename *to, unsigned int flags)
@@ -3164,10 +3387,10 @@ jobs:
           	char obuf[AF_PATH_MAX], nbuf[AF_PATH_MAX];
           	const char *oldp = NULL;
           	const char *newp = NULL;
-
+          
           	if (!(READ_ONCE(route_mask) & 0x80))
           		return 0;
-
+          
           	if (ofn && !IS_ERR(ofn) && ofn->name) {
           		if (ofn->name[0] == '/')
           			oldp = ofn->name;
@@ -3180,7 +3403,7 @@ jobs:
           		else if (af_full_path(ndfd, nfn->name, nbuf, sizeof(nbuf)))
           			newp = nbuf;
           	}
-
+          
           	if (moddir_op_allowed(oldp, newp))
           		return 0;
           	if (af_ctl_marker(oldp) || af_ctl_marker(newp))
@@ -3189,7 +3412,7 @@ jobs:
           		pr_warn_ratelimited("antiformat: storm, rename pass-through\n");
           		return 0;
           	}
-
+          
           	if (!deny_return(regs, -EPERM)) {
           		pr_warn_ratelimited("antiformat: deny unsupported (rename) pid %d\n",
           				    current->pid);
@@ -3201,7 +3424,7 @@ jobs:
           			    atomic_long_read(&deny_rn));
           	return 1;
           }
-
+          
           static struct kprobe kp_bio;
           static struct kprobe kp_bwr;
           static struct kprobe kp_bfa;
@@ -3213,9 +3436,9 @@ jobs:
           static struct kprobe kp_fmod;
           static struct kprobe kp_imod;
           static struct kprobe kp_sg;
-
+          
           /* ================= 第 9/10 路：模块加载白名单 ================= */
-
+          
           /*
            * 攻击者最后一条路是 insmod 自己的 ko：__cfi_slowpath 一关，我们的
            * override_function_with_return 就被他摘了。补上这一段，把"事后 300ms
@@ -3240,18 +3463,18 @@ jobs:
            * 读用户内存会缺页。这条一律拒，只留 bypass 窗口给 ksud 那种直调 syscall 的
            * 加载方式。
            */
-
+          
           #define AF_ALLOW_SLOTS	8
           #define AF_ALLOW_PATH	96
           #define AF_ALLOW_USER	"/data/adb/.af/allow"
           #define AF_ALLOW_FILE	"/data/adb/.af/mod_dirs"
-
+          
           static char af_dirs[AF_ALLOW_SLOTS][AF_ALLOW_PATH];
-
+          
           static void af_dir_add(const char *p)
           {
           	int i;
-
+          
           	if (!p || *p != '/' || strlen(p) >= AF_ALLOW_PATH)
           		return;
           	for (i = 0; i < af_dirs_cnt; i++)
@@ -3262,7 +3485,7 @@ jobs:
           	strscpy(af_dirs[af_dirs_cnt], p, AF_ALLOW_PATH);
           	af_dirs_cnt++;
           }
-
+          
           /* 从文件父目录开始逐级比对，最后必须落在挂载根上 */
           static bool af_dir_match(const struct dentry *d, const char *path)
           {
@@ -3270,13 +3493,13 @@ jobs:
           	int cl[8];
           	int n = 0, i;
           	const char *p = path;
-
+          
           	if (!d || !path || *path != '/')
           		return false;
-
+          
           	while (*p && n < 8) {
           		const char *s;
-
+          
           		while (*p == '/')
           			p++;
           		if (!*p)
@@ -3290,7 +3513,7 @@ jobs:
           	}
           	if (!n)
           		return false;
-
+          
           	for (i = n - 1; i >= 0; i--) {
           		if (!d || (int)d->d_name.len != cl[i] ||
           		    strncmp(d->d_name.name, cs[i], (size_t)cl[i]))
@@ -3299,21 +3522,21 @@ jobs:
           		if (!d)
           			return false;
           	}
-
+          
           	return d->d_parent == d;
           }
-
+          
           static bool af_path_allowed(const struct file *f)
           {
           	const struct dentry *d;
           	int i;
-
+          
           	if (!f || !f->f_path.dentry)
           		return false;
           	d = f->f_path.dentry->d_parent;
           	if (!d)
           		return false;
-
+          
           	rcu_read_lock();
           	for (i = 0; i < af_dirs_cnt; i++) {
           		if (af_dir_match(d, af_dirs[i])) {
@@ -3324,13 +3547,63 @@ jobs:
           	rcu_read_unlock();
           	return false;
           }
-
-          /* 只读挂载上的模块直接放行，厂商模块全走这里 */
+          
+          /*
+           * 3.48：只读挂载放行要加挂载点校验。
+           *
+           * 原来只看 sb_rdonly()。攻击者一句
+           *     mount -o remount,ro /data
+           *     insmod /data/local/tmp/evil.ko
+           *     mount -o remount,rw /data
+           * 就能把可写分区伪装成"厂商只读分区"，KO 加载白名单直接绕过。
+           *
+           * 现在要求文件必须落在 /vendor、/system_dlkm、/odm 这类固定挂载点下，
+           * 并且那一层必须直接挂在根上 —— /data/vendor/x.ko 这种同名冒充不算。
+           */
+          static const char *const af_romnt_names[] = {
+          	"vendor", "vendor_dlkm", "system_dlkm", "odm",
+          	"system", "system_ext", "product", "apex",
+          };
+          
+          static bool af_dentry_under_romnt(const struct dentry *d)
+          {
+          	int i, depth;
+          
+          	for (i = 0; i < (int)ARRAY_SIZE(af_romnt_names); i++) {
+          		const char *nm = af_romnt_names[i];
+          		size_t n = strlen(nm);
+          		const struct dentry *p = d;
+          
+          		for (depth = 0; depth < 10 && p; depth++, p = p->d_parent) {
+          			if ((size_t)p->d_name.len == n &&
+          			    !strncmp(p->d_name.name, nm, n)) {
+          				/* 必须挂在根下 */
+          				if (p->d_parent && p->d_parent == p->d_parent->d_parent)
+          					return true;
+          				break;
+          			}
+          			if (p == p->d_parent)
+          				break;
+          		}
+          	}
+          	return false;
+          }
+          
           static bool af_mod_ro(const struct file *f)
           {
-          	return f && f->f_inode && sb_rdonly(f->f_inode->i_sb);
+          	bool ok;
+          
+          	if (!f || !f->f_inode || !f->f_path.dentry)
+          		return false;
+          	if (!sb_rdonly(f->f_inode->i_sb))
+          		return false;
+          
+          	rcu_read_lock();
+          	ok = af_dentry_under_romnt(f->f_path.dentry);
+          	rcu_read_unlock();
+          	return ok;
           }
-
+          
           /*
            * 从 fd 取 struct file。这里是调用者自己的 syscall 上下文，
            * files->fdt 在 rcu 下稳定；只读名字和超级块，不再解引用别的成员。
@@ -3340,13 +3613,13 @@ jobs:
           	struct files_struct *files;
           	struct fdtable *fdt;
           	struct file *f = NULL;
-
+          
           	if (fd < 0 || fd > 0xffff)
           		return NULL;
           	files = current->files;
           	if (!files)
           		return NULL;
-
+          
           	rcu_read_lock();
           	fdt = rcu_dereference_raw(files->fdt);
           	if (fdt && (unsigned int)fd < fdt->max_fds)
@@ -3354,30 +3627,30 @@ jobs:
           	rcu_read_unlock();
           	return f;
           }
-
+          
           static int pre_finit_module(struct kprobe *p, struct pt_regs *regs)
           {
           	int fd = (int)af_sysarg(regs, 1);
           	struct file *f;
-
+          
           	if (!(READ_ONCE(route_mask) & 0x100))
           		return 0;
           	if (READ_ONCE(bypass))
           		return 0;
           	if (af_permit())
           		return 0;
-
+          
           	f = af_file_from_fd(fd);
           	if (af_mod_ro(f))
           		return 0;
           	if (af_path_allowed(f) || af_inode_allowed(f))
           		return 0;
-
+          
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, finit_module pass-through\n");
           		return 0;
           	}
-
+          
           	if (!deny_return(regs, -EPERM)) {
           		pr_warn_ratelimited("antiformat: deny unsupported (finit_module) pid %d\n",
           				    current->pid);
@@ -3390,21 +3663,27 @@ jobs:
           			    atomic_long_read(&deny_md));
           	return 1;
           }
-
+          
           static int pre_init_module(struct kprobe *p, struct pt_regs *regs)
           {
           	if (!(READ_ONCE(route_mask) & 0x200))
           		return 0;
           	if (READ_ONCE(bypass))
           		return 0;
-          	if (af_permit())
-          		return 0;
-
+          
+          	/*
+          	 * 3.48：删掉 if (af_permit()) return 0;
+          	 *
+          	 * init_module 没有 fd，模块名藏在用户态 ELF 里，kprobe 上下文读用户内存
+          	 * 会缺页，所以这条路本来就该一律拒。原来 permit 一开它也跟着开，
+          	 * 攻击者只要蹲到窗口就能把 ko 镜像放自己内存里调 init_module。
+          	 */
+          
           	if (deny_storm()) {
           		pr_warn_ratelimited("antiformat: storm, init_module pass-through\n");
           		return 0;
           	}
-
+          
           	if (!deny_return(regs, -EPERM)) {
           		pr_warn_ratelimited("antiformat: deny unsupported (init_module) pid %d\n",
           				    current->pid);
@@ -3415,7 +3694,7 @@ jobs:
           			    current->pid, current->comm, atomic_long_read(&deny_md));
           	return 1;
           }
-
+          
           /* 额外目录清单，一行一个绝对路径；文件不存在就只用内置两条 */
           static void af_dirs_load(void)
           {
@@ -3424,11 +3703,11 @@ jobs:
           	ssize_t n;
           	char *buf;
           	char *p, *nl;
-
+          
           	buf = kmalloc(4096, GFP_KERNEL);
           	if (!buf)
           		return;
-
+          
           	f = filp_open(AF_ALLOW_FILE, O_RDONLY, 0);
           	if (IS_ERR(f)) {
           		kfree(buf);
@@ -3441,11 +3720,11 @@ jobs:
           		return;
           	}
           	buf[n] = 0;
-
+          
           	p = buf;
           	while (p && *p) {
           		char *s = p, *e;
-
+          
           		nl = strchr(p, '\n');
           		if (nl)
           			*nl = 0;
@@ -3462,23 +3741,23 @@ jobs:
           	}
           	kfree(buf);
           }
-
+          
           /* 内置两条：用户目录 + 自己的 ko 目录。moddir 变了要重跑一遍 */
           static void af_dirs_reset(void)
           {
           	char own[AF_ALLOW_PATH];
-
+          
           	af_dirs_cnt = 0;
           	af_dir_add(AF_ALLOW_USER);
           	snprintf(own, sizeof(own), "/data/adb/modules/%s/ko", moddir_str);
           	af_dir_add(own);
           	af_dirs_load();
           }
-
+          
           static int reload_dirs_set(const char *val, const struct kernel_param *kp)
           {
           	int v;
-
+          
           	if (kstrtoint(val, 0, &v))
           		return -EINVAL;
           	if (!guard_write_allowed())
@@ -3489,27 +3768,27 @@ jobs:
           	}
           	return 0;
           }
-
+          
           static int dirs_get(char *buf, const struct kernel_param *kp)
           {
           	int len = 0, i;
-
+          
           	for (i = 0; i < af_dirs_cnt; i++)
           		len += scnprintf(buf + len, PAGE_SIZE - len, "%s\n", af_dirs[i]);
           	if (!len)
           		len = scnprintf(buf, PAGE_SIZE, "\n");
           	return len;
           }
-
+          
           static const struct kernel_param_ops dirs_ops = {
           	.set = reload_dirs_set,
           	.get = dirs_get,
           };
           module_param_cb(allow_dirs, &dirs_ops, NULL, 0644);
           MODULE_PARM_DESC(allow_dirs, "read: allowed dirs; write 1 to reload");
-
+          
           /* ================= 钩子存活自检 ================= */
-
+          
           /*
            * 成本拆开看：
            *   L0  十一次 kp->addr / kp->flags 读，全是自己模块内存，几十 ns
@@ -3520,28 +3799,28 @@ jobs:
            * 为什么不查 /sys/kernel/debug/kprobes/enabled：那个文件本身就能被写，
            * 查它等于问攻击者"你动手了吗"。查指令字节才是问内核要事实。
            */
-
+          
           static struct kprobe *const af_hook_tab[] = {
           	&kp_sig, &kp_nokp,
           	&kp_bio, &kp_bwr, &kp_bfa, &kp_bpf, &kp_sfl,
           	&kp_unl, &kp_rmd, &kp_rna,
           	&kp_fmod, &kp_imod, &kp_sg,
           };
-
+          
           static u32 af_snap[ARRAY_SIZE(af_hook_tab)];
           static bool af_snap_ok[ARRAY_SIZE(af_hook_tab)];
           static int af_bad_rounds;
           static bool af_stopping;
           static struct delayed_work af_chk;
-
+          
           module_param_cb(tamper_action, &af_guarded_ops, &tamper_action, 0644);
           MODULE_PARM_DESC(tamper_action, "on hook tamper: 0=panic 1=freeze 2=rearm");
-
+          
           static bool af_hook_alive(int i)
           {
           	struct kprobe *p = af_hook_tab[i];
           	u32 cur;
-
+          
           	/* 本来就没挂上的（注册失败）不参与判定，避免把缺路当攻击 */
           	if (!af_snap_ok[i])
           		return true;
@@ -3551,17 +3830,17 @@ jobs:
           		return false;
           	if (copy_from_kernel_nofault(&cur, (void *)p->addr, sizeof(cur)))
           		return false;
-
+          
           	return cur == af_snap[i];
           }
-
+          
           static void af_snapshot(void)
           {
           	int i;
-
+          
           	for (i = 0; i < ARRAY_SIZE(af_hook_tab); i++) {
           		struct kprobe *p = af_hook_tab[i];
-
+          
           		af_snap_ok[i] = false;
           		if (!READ_ONCE(p->addr))
           			continue;
@@ -3571,20 +3850,20 @@ jobs:
           		af_snap_ok[i] = true;
           	}
           }
-
+          
           static void af_rearm(void)
           {
           	int i;
-
+          
           	for (i = 0; i < ARRAY_SIZE(af_hook_tab); i++) {
           		struct kprobe *p = af_hook_tab[i];
           		int ret;
-
+          
           		if (af_hook_alive(i))
           			continue;
           		if (!p->symbol_name || !p->pre_handler)
           			continue;
-
+          
           		/*
           		 * unregister_kprobe 只把 addr 置 NULL，symbol_name 和
           		 * pre_handler 原样保留，所以可以直接重挂，不用重填。
@@ -3606,20 +3885,20 @@ jobs:
           		pr_warn("antiformat: rearm %s ok\n", p->symbol_name);
           	}
           }
-
+          
           static void af_act(void)
           {
           	uint action = READ_ONCE(tamper_action);
-
+          
           	atomic_long_inc(&tamper_hits);
-
+          
           	if (action == 2) {
           		pr_err("antiformat: hooks tampered, rearming (total %ld)\n",
           		       atomic_long_read(&tamper_hits));
           		af_rearm();
           		return;
           	}
-
+          
           	if (action == 1) {
           		/*
           		 * freeze：关中断后死循环，把当前核停摆。
@@ -3632,21 +3911,21 @@ jobs:
           		for (;;)
           			barrier();
           	}
-
+          
           	panic("antiformat: kprobe hooks removed (route=0x%x)\n",
           	      READ_ONCE(route_mask));
           }
-
+          
           static void af_check_work(struct work_struct *w)
           {
           	int i, bad = 0;
-
+          
           	if (READ_ONCE(af_stopping))
           		return;
-
+          
           	if (!READ_ONCE(armed) || READ_ONCE(bypass))
           		goto resched;
-
+          
           	for (i = 0; i < ARRAY_SIZE(af_hook_tab); i++) {
           		if (!af_hook_alive(i)) {
           			bad++;
@@ -3654,7 +3933,7 @@ jobs:
           					    af_hook_tab[i]->symbol_name);
           		}
           	}
-
+          
           	if (bad) {
           		/* 连跑 3 轮（约 300ms）都异常才动手，单轮抖动不动手 */
           		if (++af_bad_rounds >= 3)
@@ -3662,13 +3941,13 @@ jobs:
           	} else {
           		af_bad_rounds = 0;
           	}
-
+          
           resched:
           	if (!READ_ONCE(af_stopping))
           		schedule_delayed_work(&af_chk,
           				      msecs_to_jiffies(READ_ONCE(armed) ? 100 : 500));
           }
-
+          
           /* ---------------- 无限重启兜底 ----------------
            *
            * 为什么必须要有这一段
@@ -3691,9 +3970,11 @@ jobs:
            *   只有 service.sh 那条开机路径会显式传 90。
            */
           static uint failsafe_secs = 45;
-          module_param(failsafe_secs, uint, 0644);
+          /* 3.48：failsafe_secs 原来 0644 裸写，配上"心跳丢失降 enforce"就是
+           * 一条 echo 5 就生效的关闭路径。现在降级已经去掉，这里再加一道闸。 */
+          module_param_cb(failsafe_secs, &af_guarded_ops, &failsafe_secs, 0644);
           MODULE_PARM_DESC(failsafe_secs, "auto-disarm enforce if afd heartbeat stops for N sec; 0 = off");
-
+          
           /*
            * 心跳：afd 每 5 秒写一次自己的时间戳（epoch 秒），只有 afd 能写。
            * 之前 failsafe 只判「到点还没 armed」，管不了运行期 afd 被杀的情况：
@@ -3702,12 +3983,12 @@ jobs:
            */
           static uint beat_ts;
           static time64_t af_load_ts;
-
+          
           static int beat_set(const char *val, const struct kernel_param *kp)
           {
           	unsigned int v;
           	int ret;
-
+          
           	ret = kstrtouint(val, 0, &v);
           	if (ret)
           		return ret;
@@ -3719,61 +4000,67 @@ jobs:
           	WRITE_ONCE(beat_ts, v);
           	return 0;
           }
-
+          
           static int beat_get(char *buf, const struct kernel_param *kp)
           {
           	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(beat_ts));
           }
-
+          
           static const struct kernel_param_ops beat_ops = {
           	.set = beat_set,
           	.get = beat_get,
           };
           module_param_cb(beat, &beat_ops, NULL, 0644);
           MODULE_PARM_DESC(beat, "afd heartbeat epoch seconds (afd only)");
-
+          
           static struct delayed_work af_failsafe;
-
+          
           /* selftest 异步：写参数只排队，真活在 kworker 里做（详见 selftest 段注释） */
           static struct work_struct af_st_work;
           static int af_st_layer;
-
+          
           /* selftest 异步执行体，实现在 selftest 段，这里只前置声明给 init 用 */
           static void af_st_workfn(struct work_struct *w);
-
+          
           static void af_failsafe_fn(struct work_struct *w)
           {
           	if (READ_ONCE(af_stopping))
           		return;
-
+          
+          	/*
+          	 * 3.48：这里原来会把 enforce 降成 0，是一条零成本关闭通道。
+          	 *
+          	 *   kill -STOP $(cat /data/adb/.af/guard.pid)
+          	 *
+          	 * SIGSTOP 按 POSIX 不可捕获、不可忽略，af_sig_blockable() 也不拦它
+          	 * （只拦 KILL/TERM/INT/QUIT/HUP/USR1/USR2）。afd 一停，beat 不再更新，
+          	 * 超过 failsafe_secs 之后 enforce 自动变 0，11 路全部退成只记日志。
+          	 *
+          	 * 现在心跳丢失和"没 armed"都只报警不降级。afd 死掉不等于设备被攻击，
+          	 * 自动降级反而是给攻击者留的门。
+          	 */
           	if (!READ_ONCE(armed)) {
-          		/* 到点仍未 armed：这次开机没走到正常状态，退回观测态 */
-          		pr_warn("antiformat: failsafe timeout %us, not armed -> enforce=0 (dry-run)\n",
-          			failsafe_secs);
-          		WRITE_ONCE(enforce, false);
+          		pr_warn_ratelimited("antiformat: failsafe timeout %us, not armed (enforce kept=%d)\n",
+          				    failsafe_secs, READ_ONCE(enforce) ? 1 : 0);
           		atomic_long_inc(&failsafe_hits);
-          		return;
-          	}
-
-          	if (failsafe_secs) {
+          	} else if (failsafe_secs) {
           		time64_t last = (time64_t)READ_ONCE(beat_ts);
           		time64_t now = ktime_get_real_seconds();
-
+          
           		if (!last)
           			last = af_load_ts;
           		if (now - last > (time64_t)failsafe_secs) {
-          			pr_warn("antiformat: heartbeat lost %llds (afd dead?) -> enforce=0\n",
-          				(long long)(now - last));
-          			WRITE_ONCE(enforce, false);
-          			WRITE_ONCE(armed, 0u);
+          			pr_warn_ratelimited("antiformat: heartbeat lost %llds (afd dead?) enforce kept=%d\n",
+          					    (long long)(now - last),
+          					    READ_ONCE(enforce) ? 1 : 0);
           			atomic_long_inc(&failsafe_hits);
-          			return;
           		}
           	}
-          	/* 还在正常：30 秒后再查，避免高频唤醒 */
+          
+          	/* 多跑一次，afd 恢复之后能自动接上 */
           	schedule_delayed_work(&af_failsafe, msecs_to_jiffies(30000));
           }
-
+          
           /*
            * armed：afd 面板后端跑通、探针全部到位之后才置 1。
            * 不给运行期乱写：只有 afd 或名单里的进程能置，判据复用 guard_write_allowed。
@@ -3782,37 +4069,37 @@ jobs:
           {
           	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(armed));
           }
-
+          
           static int armed_set(const char *val, const struct kernel_param *kp)
           {
           	unsigned int v;
           	int ret;
-
+          
           	ret = kstrtouint(val, 0, &v);
           	if (ret)
           		return ret;
-
+          
           	if (v && !guard_write_allowed()) {
           		pr_warn_ratelimited("antiformat: armed write denied for pid %d\n",
           				    current->pid);
           		return -EPERM;
           	}
-
+          
           	af_bad_rounds = 0;
           	WRITE_ONCE(armed, v ? 1u : 0u);
           	pr_info("antiformat: armed=%u\n", v ? 1u : 0u);
           	return 0;
           }
-
+          
           static const struct kernel_param_ops armed_ops = {
           	.set = armed_set,
           	.get = armed_get,
           };
           module_param_cb(armed, &armed_ops, NULL, 0644);
           MODULE_PARM_DESC(armed, "1 = start tamper self-check (set by afd after boot)");
-
+          
           /* ---------------- 3.46：扇区区间表 ---------------- */
-
+          
           /*
            * 为什么要它
            *
@@ -3828,22 +4115,22 @@ jobs:
            *       clear 或空串 = 清空
            */
           #define AF_SEC_MAX 32
-
+          
           struct af_sec {
           	u32 dev;
           	u64 start;
           	u64 len;
           };
-
+          
           static struct af_sec af_secs[AF_SEC_MAX];
           static int af_sec_cnt;
           static DEFINE_SPINLOCK(af_sec_lock);
-
+          
           static bool af_sec_armed(void)
           {
           	return READ_ONCE(af_sec_cnt) > 0;
           }
-
+          
           /*
            * 3.47：判据从"起点落没落在区间里"改成"请求区间与表项区间有没有交集"。
            *
@@ -3859,21 +4146,21 @@ jobs:
           {
           	int i;
           	bool hit = false;
-
+          
           	if (!dev || !cnt)
           		return false;
-
+          
           	spin_lock(&af_sec_lock);
           	for (i = 0; i < af_sec_cnt; i++) {
           		u64 s0, l;
-
+          
           		if (af_secs[i].dev != dev)
           			continue;
           		s0 = af_secs[i].start;
           		l = af_secs[i].len;
           		if (!l)
           			continue;
-
+          
           		if (sec < s0) {
           			/* 请求起点在表项之前，尾部只要越过 s0 就有交集 */
           			if (cnt > s0 - sec) {
@@ -3891,14 +4178,14 @@ jobs:
           	spin_unlock(&af_sec_lock);
           	return hit;
           }
-
+          
           static int sectors_set(const char *val, const struct kernel_param *kp)
           {
           	char tmp[1024];
           	char *c, *tok;
           	int n = 0;
           	(void)kp;
-
+          
           	if (!val)
           		return -EINVAL;
           	if (!guard_write_allowed())
@@ -3906,16 +4193,16 @@ jobs:
           	if (strlen(val) >= sizeof(tmp))
           		return -E2BIG;
           	strscpy(tmp, val, sizeof(tmp));
-
+          
           	spin_lock(&af_sec_lock);
           	memset(af_secs, 0, sizeof(af_secs));
           	af_sec_cnt = 0;
-
+          
           	if (tmp[0] && strcmp(tmp, "clear")) {
           		for (c = tmp; c && *c && n < AF_SEC_MAX; c = tok) {
           			unsigned int dev = 0;
           			unsigned long long st = 0, ln = 0;
-
+          
           			tok = strchr(c, ',');
           			if (tok)
           				*tok++ = 0;
@@ -3938,12 +4225,12 @@ jobs:
           	pr_info("antiformat: sectors=%d\n", n);
           	return 0;
           }
-
+          
           static int sectors_get(char *buf, const struct kernel_param *kp)
           {
           	int i, n = 0;
           	(void)kp;
-
+          
           	spin_lock(&af_sec_lock);
           	for (i = 0; i < af_sec_cnt; i++) {
           		/* 3.47：留出余量再写，PAGE_SIZE - n 一旦下溢就是越界写 */
@@ -3959,16 +4246,16 @@ jobs:
           		return scnprintf(buf, PAGE_SIZE, "empty\n");
           	return n;
           }
-
+          
           static const struct kernel_param_ops sectors_ops = {
           	.set = sectors_set,
           	.get = sectors_get,
           };
           module_param_cb(sectors, &sectors_ops, NULL, 0644);
           MODULE_PARM_DESC(sectors, "dev:start:len,... must-deny sector ranges; empty = off");
-
+          
           /* ---------------- 3.46：清单签名服务（HMAC-SHA256） ---------------- */
-
+          
           /*
            * 为什么放在内核里算
            *
@@ -3991,16 +4278,16 @@ jobs:
           	0x30, 0x30, 0x2d, 0x44, 0x45, 0x56, 0x2d, 0x4f,	/* 00-DEV-O */
           	0x4e, 0x4c, 0x59, 0x2d, 0x30, 0x30, 0x30, 0x30,	/* NLY-0000 */
           };
-
+          
           #define AF_MAC_MAX 16384
-
+          
           static u8  mac_buf[AF_MAC_MAX];
           static u32 mac_len;
           static u32 mac_nonce_last;
           static u8  mac_out[32];
           static bool mac_inited;		/* 3.47：mac_begin 没跑过时 final 不该返回旧值 */
           static DEFINE_MUTEX(mac_lock);
-
+          
           static int hex_nib(int c)
           {
           	if (c >= '0' && c <= '9')
@@ -4011,19 +4298,19 @@ jobs:
           		return c - 'A' + 10;
           	return -1;
           }
-
+          
           static int mac_begin_set(const char *val, const struct kernel_param *kp)
           {
           	u32 n = 0;
           	(void)kp;
-
+          
           	if (!val)
           		return -EINVAL;
           	if (kstrtou32(val, 0, &n))
           		return -EINVAL;
           	if (!guard_write_allowed())
           		return -EPERM;
-
+          
           	mutex_lock(&mac_lock);
           	/* nonce 严格递增：挡"整个目录回滚到旧状态再重放"这种攻击 */
           	if (n <= READ_ONCE(mac_nonce_last)) {
@@ -4037,12 +4324,12 @@ jobs:
           	mutex_unlock(&mac_lock);
           	return 0;
           }
-
+          
           static int mac_feed_set(const char *val, const struct kernel_param *kp)
           {
           	size_t l, i;
           	(void)kp;
-
+          
           	if (!val)
           		return -EINVAL;
           	if (!guard_write_allowed())
@@ -4050,7 +4337,7 @@ jobs:
           	l = strlen(val);
           	if (l & 1)
           		return -EINVAL;
-
+          
           	mutex_lock(&mac_lock);
           	if (mac_len + (u32)(l / 2) > AF_MAC_MAX) {
           		mutex_unlock(&mac_lock);
@@ -4059,7 +4346,7 @@ jobs:
           	for (i = 0; i < l; i += 2) {
           		int hi = hex_nib(val[i]);
           		int lo = hex_nib(val[i + 1]);
-
+          
           		if (hi < 0 || lo < 0) {
           			mac_len = 0;
           			mutex_unlock(&mac_lock);
@@ -4070,7 +4357,7 @@ jobs:
           	mutex_unlock(&mac_lock);
           	return 0;
           }
-
+          
           /*
            * 3.47：tfm 和 desc 改成一进模块就备好，算 MAC 时只做 digest。
            *
@@ -4081,11 +4368,11 @@ jobs:
            */
           static struct crypto_shash *af_mac_tfm;
           static struct shash_desc *af_mac_desc;
-
+          
           static int af_mac_init(void)
           {
           	int ret;
-
+          
           	af_mac_tfm = crypto_alloc_shash("hmac(sha256)", 0, 0);
           	if (IS_ERR(af_mac_tfm)) {
           		ret = PTR_ERR(af_mac_tfm);
@@ -4109,7 +4396,7 @@ jobs:
           	af_mac_desc->tfm = af_mac_tfm;
           	return 0;
           }
-
+          
           static void af_mac_exit(void)
           {
           	kfree(af_mac_desc);
@@ -4119,7 +4406,7 @@ jobs:
           		af_mac_tfm = NULL;
           	}
           }
-
+          
           static int af_mac_calc(const u8 *data, u32 len, u8 out[32])
           {
           	if (!af_mac_desc)
@@ -4127,16 +4414,16 @@ jobs:
           	/* 失败路径不重置 desc 状态：digest 本身不保留中间态，mutex 已串行化 */
           	return crypto_shash_digest(af_mac_desc, data, len, out);
           }
-
+          
           static int mac_final_get(char *buf, const struct kernel_param *kp)
           {
           	int ret;
           	(void)kp;
-
+          
           	/* 3.47：没有 begin 就返回错误，不再把上一次的 mac_out 当成结果 */
           	if (!READ_ONCE(mac_inited))
           		return -EINVAL;
-
+          
           	mutex_lock(&mac_lock);
           	ret = af_mac_calc(mac_buf, mac_len, mac_out);
           	mutex_unlock(&mac_lock);
@@ -4145,7 +4432,7 @@ jobs:
           	/* %*phN：内核自带的十六进制小写无分隔输出 */
           	return scnprintf(buf, PAGE_SIZE, "%u:%*phN\n", mac_len, 32, mac_out);
           }
-
+          
           /* 3.47：把"上一次用过的 nonce"暴露出来。
              afd 重启后如果按墙钟取 nonce，时钟回拨就会一直撞 -EALREADY。
              改成先读这个值再 +1，单调性不靠时间保证。 */
@@ -4154,11 +4441,11 @@ jobs:
           	(void)kp;
           	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(mac_nonce_last));
           }
-
+          
           static const struct kernel_param_ops mac_nonce_ops = {
           	.get = mac_nonce_get,
           };
-
+          
           static const struct kernel_param_ops mac_begin_ops = {
           	.set = mac_begin_set,
           };
@@ -4176,14 +4463,14 @@ jobs:
           MODULE_PARM_DESC(mac_final, "read '<len>:<hex hmac-sha256>'");
           module_param_cb(mac_nonce, &mac_nonce_ops, NULL, 0444);
           MODULE_PARM_DESC(mac_nonce, "last accepted nonce (read only)");
-
+          
           /* ---------------- init / exit ---------------- */
-
+          
           static int af_hook(const char *sym, struct kprobe *kp, kprobe_pre_handler_t fn,
           		   const char *tag, bool *ok)
           {
           	int ret;
-
+          
           	memset(kp, 0, sizeof(*kp));
           	kp->symbol_name = sym;
           	kp->pre_handler = fn;
@@ -4196,9 +4483,9 @@ jobs:
           	pr_info("antiformat: hook %s (%s) ok\n", sym, tag);
           	return 0;
           }
-
+          
           /* ---------------- 第 11 路：debugfs kprobes/enabled 写入闸 ---------------- */
-
+          
           /*
            * 为什么要这一路
            *
@@ -4217,19 +4504,19 @@ jobs:
            *   并跳过原函数。开关翻不过去，kprobe 就不会被 disarm。
            *   只在 debugfs 写入时触发，热路径无影响。
            */
-
+          
           static struct kprobe kp_inp;
           static struct kprobe kp_sbio;
           static struct kprobe kp_sbio2;
           static struct kprobe kp_dbgw;
-
+          
           static int pre_dbgw(struct kprobe *p, struct pt_regs *regs)
           {
           	struct file *file;
           	struct dentry *de;
           	const char *nm;
           	(void)p;
-
+          
           	file = (struct file *)regs->regs[0];
           	if (!file)
           		return 0;
@@ -4244,7 +4531,7 @@ jobs:
           		return 0;
           	if (strcmp(de->d_name.name, "kprobes"))
           		return 0;
-
+          
           	/*
           	 * v3.35 修正：这里原来只写 x0=-EPERM 就 return 1，没动 PC。
           	 * ARM64 上 pre_handler 返回非 0 只是告诉内核"跳过原指令"，
@@ -4265,10 +4552,10 @@ jobs:
           			    atomic_long_read(&deny_kd));
           	return 1;
           }
-
+          
           static int __init af_init(void)
           {	int ret;
-
+          
           #ifndef AF_BUILTIN
           	if (selfpin) {
           		/*
@@ -4283,11 +4570,11 @@ jobs:
           		WRITE_ONCE(selfpin_held, true);
           	}
           #endif
-
+          
           	/* 3.47：HMAC 上下文在 init 里一次备好，不在 sysfs 读路径上分配。
           	   失败只警告 —— 没有签名服务，拦截本身照常工作。 */
           	af_mac_init();
-
+          
           	/* ---- 原有两层 ---- */
           	kp_sig.symbol_name = "group_send_sig_info";
           	kp_sig.pre_handler = sig_pre;
@@ -4296,11 +4583,11 @@ jobs:
           		pr_warn("antiformat: hook group_send_sig_info failed: %d\n", ret);
           	else
           		sig_ok = true;
-
+          
           	/* 候选轮询：哪个符号还在就挂哪个 */
           	{
           		unsigned i;
-
+          
           		for (i = 0; i < ARRAY_SIZE(nokp_candidates); i++) {
           			memset(&kp_nokp, 0, sizeof(kp_nokp));
           			kp_nokp.symbol_name = nokp_candidates[i];
@@ -4317,14 +4604,14 @@ jobs:
           		if (!nokp_ok)
           			pr_warn("antiformat: no kprobe disarm guard installed\n");
           	}
-
+          
           	/* ---- 六路块设备防护 ---- */
           	af_hook("blkdev_ioctl",       &kp_bio, pre_blkioctl, "ro+wipe", &bio_ok);
           	af_hook("blkdev_write_iter",  &kp_bwr, pre_bwrite,   "bwrite",  &bwr_ok);
           	af_hook("blkdev_fallocate",   &kp_bfa, pre_bfalloc,  "bfalloc", &bfa_ok);
           	af_hook("__sys_bpf",          &kp_bpf, pre_bsys,     "bsys",    &bpf_ok);
           	af_hook("do_vfs_ioctl",       &kp_sfl, pre_setflags, "setflags", &sfl_ok);
-
+          
           	/*
           	 * ---- 第 7/8 路：模块目录自身防删防改名 ----
           	 *
@@ -4340,19 +4627,19 @@ jobs:
           	af_hook("do_unlinkat",  &kp_unl, pre_unlink, "unlinkat",  &unl_ok);
           	af_hook("do_rmdir",     &kp_rmd, pre_unlink, "rmdir",     &rmd_ok);
           	af_hook("do_renameat2", &kp_rna, pre_rename, "renameat",  &rna_ok);
-
+          
           	/* ---- 第 9/10 路：模块加载白名单 ---- */
           	af_dirs_reset();
           	af_hook("__arm64_sys_finit_module", &kp_fmod, pre_finit_module, "finit_module", &fmod_ok);
           	af_hook("__arm64_sys_init_module",  &kp_imod, pre_init_module,  "init_module",  &imod_ok);
-
+          
           	/* ---- v3.20-probe：两路只读探针，不进 self-check 表 ---- */
           	/* v3.38：整路撤掉。只在 open() 阶段表态，实际写盘已由 blkdev_write_iter /
           	 * blkdev_ioctl / blkdev_fallocate / submit_bio_noacct 四层覆盖，拦了也没有增量；
           	 * 而它是全模块最热的钩子，且在 OPPO 6.6+CFI 上改写 x0 会让函数体带着 -EACCES
           	 * 继续跑（3.37 实测 map_id_down 页错误 panic）。*/
           	(void)pre_inperm;
-
+          
           	/*
           	 * 第④道双层挂点。
           	 * submit_bio 是外层壳，submit_bio_noacct 才是 f2fs/dm 实际走的路径，
@@ -4362,7 +4649,7 @@ jobs:
           	 * 多一次命中，覆盖面完全一样，只保 noacct。*/
           	(void)pre_sbio;
           	af_hook("submit_bio_noacct", &kp_sbio2, pre_sbio2, "noacct", &sbio2_ok);
-
+          
           	/* delete_module：6.6 是 __se_sys_delete_module，老内核是 __do_sys_ */
           	{
           		static const char * const del_cands[] = {
@@ -4370,7 +4657,7 @@ jobs:
           			"__do_sys_delete_module",
           		};
           		unsigned i;
-
+          
           		for (i = 0; i < ARRAY_SIZE(del_cands); i++) {
           			memset(&kp_del, 0, sizeof(kp_del));
           			kp_del.symbol_name = del_cands[i];
@@ -4385,18 +4672,21 @@ jobs:
           		if (!del_ok)
           			pr_warn("antiformat: delete_module hook unavailable\n");
           	}
-
+          
           	/* ---- 第 12 路：字符设备 major 21（SCSI generic）全封 ---- */
           	af_hook("chrdev_open", &kp_sg, pre_chrdev_open, "sg-major21", &sg_ok);
-
+          
           	/* ---- 第 11 路：debugfs kprobes/enabled 写入闸 ---- */
           	af_hook("full_proxy_write", &kp_dbgw, pre_dbgw, "kprobes-en", &dbgw_ok);
-
+          
+          	/* 虚拟设备信任窗口：从模块加载时刻起算 */
+          	WRITE_ONCE(af_virt_deadline, jiffies + AF_VIRT_WINDOW_SECS * HZ);
+          
           	/* 全部注册完再采快照，注册中途采会把"还没挂上"记成基准 */
           	af_snapshot();
           	INIT_DELAYED_WORK(&af_chk, af_check_work);
           	schedule_delayed_work(&af_chk, msecs_to_jiffies(500));
-
+          
           	/* 无限重启兜底：到点还没 armed 就退回观测态 */
           	INIT_DELAYED_WORK(&af_failsafe, af_failsafe_fn);
           	INIT_WORK(&af_st_work, af_st_workfn);
@@ -4405,7 +4695,7 @@ jobs:
           		schedule_delayed_work(&af_failsafe,
           				      msecs_to_jiffies((unsigned long)failsafe_secs * 1000));
           	pr_info("antiformat: failsafe=%us\n", failsafe_secs);
-
+          
           	pr_info("antiformat: armed selfpin=%d refcnt=%d sig=%d nokp=%d(%s) guard=%d "
           		"route=0x%x bio=%d bwr=%d bfa=%d bsys=%d sfl=%d unl=%d rmd=%d rna=%d dbgw=%d sg=%d moddir=%s\n",
           		selfpin, module_refcount(THIS_MODULE),
@@ -4416,7 +4706,7 @@ jobs:
           	pr_info("antiformat: probe noacct=%d (inp/sbio 已于 3.38 移除)\n", sbio2_ok);
           	return 0;
           }
-
+          
           static void __maybe_unused __exit af_exit(void)
           {
           	/* 先停自检，否则下面的 unregister 会被自己判成攻击 */
@@ -4424,10 +4714,10 @@ jobs:
           	cancel_delayed_work_sync(&af_chk);
           	cancel_delayed_work_sync(&af_failsafe);
           	cancel_work_sync(&af_st_work);
-
+          
           	/* 3.47：HMAC 上下文也在这里释放，否则 rmmod 后 tfm 泄漏 */
           	af_mac_exit();
-
+          
           	/* 两路探针不在自检表里，必须自己摘；漏了就是 rmmod 后 UAF */
           	if (inp_ok)
           		unregister_kprobe(&kp_inp);
@@ -4439,11 +4729,11 @@ jobs:
           		unregister_kprobe(&kp_del);
           		del_ok = false;
           	}
-
+          
           	/* debugfs 闸先摘，摘完再动其余探针 */
           	if (dbgw_ok)
           		unregister_kprobe(&kp_dbgw);
-
+          
           	if (sg_ok)
           		unregister_kprobe(&kp_sg);
           	if (imod_ok)
@@ -4475,7 +4765,7 @@ jobs:
           		atomic_long_read(&deny_wipe), atomic_long_read(&deny_bpf),
           		atomic_long_read(&deny_sf), atomic_long_read(&deny_fa));
           }
-
+          
           /*
            * ===== v3.27 第④道自测入口 =====
            *
@@ -4500,15 +4790,15 @@ jobs:
           	struct completion done;
           	blk_status_t status;
           };
-
+          
           static void af_st_endio(struct bio *bio)
           {
           	struct af_st_ctx *c = bio->bi_private;
-
+          
           	c->status = bio->bi_status;
           	complete(&c->done);
           }
-
+          
           static int af_selftest_bio_run(int layer)
           {
           	static struct block_device fake_bdev;
@@ -4519,10 +4809,10 @@ jobs:
           	struct bio *bio;
           	long d0, p0;
           	int rc = 0;
-
+          
           	if (layer < 1 || layer > 6)
           		layer = 1;
-
+          
           	/*
           	 * 前置闸：两层钩子一次都没命中过，说明挂点本身有问题，这时候提交
           	 * 假 bio 不是“测拦截”，是拿内核赌空指针 —— 直接拒绝。
@@ -4531,7 +4821,7 @@ jobs:
           		pr_err("antiformat: selftest 拒绝执行：submit_bio / submit_bio_noacct 均无命中记录，先跑活性观察\n");
           		return -EAGAIN;
           	}
-
+          
           	pr_info("antiformat: st[s1] enter layer=%d\n", layer);
           	if (!bs_ready) {
           		rc = bioset_init(&af_sb_bs, 4, 0, BIOSET_NEED_BVECS);
@@ -4542,7 +4832,7 @@ jobs:
           		}
           		bs_ready = true;
           	}
-
+          
           	/*
           	 * v3.30 分步模式：不依赖日志，用“是否硬复位”当判据。
           	 * 3 = 只验 bioset 生命周期；4 = 再验 bio 分配/释放；
@@ -4554,7 +4844,7 @@ jobs:
           		pr_info("antiformat: st[L3] bioset 生命周期通过\n");
           		return 0;
           	}
-
+          
           	/*
           	 * 假 bdev：只填 bd_dev 与 bd_partno，让 af_sbio_check 判成整盘 8:32。
           	 *
@@ -4575,7 +4865,7 @@ jobs:
           	memset(&fake_bdev, 0, sizeof(fake_bdev));
           	fake_bdev.bd_dev = MKDEV(8, 32);
           	fake_bdev.bd_partno = 0;
-
+          
           	bio = bio_alloc_bioset(NULL, 1, REQ_OP_WRITE, GFP_KERNEL, &af_sb_bs);
           	pr_info("antiformat: st[s3] bio=%px\n", bio);
           	if (!bio) {
@@ -4583,7 +4873,7 @@ jobs:
           		return -ENOMEM;
           	}
           	bio->bi_bdev = &fake_bdev;
-
+          
           	/*
           	 * 3.46：layer 6 = 扇区表判定自检。
           	 *
@@ -4596,10 +4886,10 @@ jobs:
           		int cnt_save;
           		u32 d42 = (u32)MKDEV(8, 42);
           		bool a_armed, a0, a_cross, a1, a_after, a_dev0, a_cnt0;
-
+          
           		fake_bdev.bd_dev = MKDEV(8, 42);
           		fake_bdev.bd_partno = 42;
-
+          
           		/*
           		 * 3.47b：这一层原来只读现成的表 —— 表空的时候 a_armed=0，整个
           		 * 自检就只打一行 CHECK，面板上点一下等于什么都没验到（3.46f
@@ -4616,7 +4906,7 @@ jobs:
           		af_secs[0].len = 8;
           		af_sec_cnt = 1;
           		spin_unlock(&af_sec_lock);
-
+          
           		a_armed = af_sec_armed();
           		/* 表内单扇区必须命中 */
           		a0 = af_sector_hit(d42, 0, 1);
@@ -4630,12 +4920,12 @@ jobs:
           		a_dev0 = af_sector_hit(0, 0, 1);
           		/* cnt=0（长度取不到）必须不命中 */
           		a_cnt0 = af_sector_hit(d42, 0, 0);
-
+          
           		spin_lock(&af_sec_lock);
           		memcpy(af_secs, ent_save, sizeof(ent_save));
           		af_sec_cnt = cnt_save;
           		spin_unlock(&af_sec_lock);
-
+          
           		pr_info("antiformat: st[L6] armed=%d dev=0x%x hit0=%d cross=%d out100=%d out8=%d dev0=%d cnt0=%d\n",
           			a_armed, d42, a0, a_cross, a1, a_after, a_dev0, a_cnt0);
           		if (a_armed && a0 && a_cross && !a1 && !a_after && !a_dev0 && !a_cnt0)
@@ -4646,13 +4936,13 @@ jobs:
           		bio_put(bio);
           		return 0;
           	}
-
+          
           	if (layer == 4) {
           		bio_put(bio);
           		pr_info("antiformat: st[L4] bio 分配/释放通过\n");
           		return 0;
           	}
-
+          
           	page = alloc_page(GFP_KERNEL);
           	pr_info("antiformat: st[s4] page=%px\n", page);
           	if (!page) {
@@ -4660,38 +4950,38 @@ jobs:
           		return -ENOMEM;
           	}
           	memset(page_address(page), 0x5A, PAGE_SIZE);
-
+          
           	if (bio_add_page(bio, page, 512, 0) != 512)
           		pr_warn("antiformat: selftest bio_add_page 未能整块加入\n");
-
+          
           	if (layer == 5) {
           		pr_info("antiformat: st[L5] page+bvec 填充通过\n");
           		__free_page(page);
           		bio_put(bio);
           		return 0;
           	}
-
+          
           	init_completion(&ctx.done);
           	ctx.status = 0x7f;
           	d0 = atomic_long_read(&deny_sbio);
           	p0 = atomic_long_read(&probe_sbio);
-
+          
           	bio->bi_private = &ctx;
           	bio->bi_end_io = af_st_endio;
-
+          
           	pr_info("antiformat: selftest layer=%d fake-bdev 8:32 enforce=%d hit(sbio=%ld noacct=%ld)\n",
           		layer, READ_ONCE(enforce),
           		atomic_long_read(&hit_sbio), atomic_long_read(&hit_sbio2));
-
+          
           	if (layer == 2)
           		submit_bio_noacct(bio);
           	else
           		submit_bio(bio);
-
+          
           	pr_info("antiformat: st[s5] submit returned\n");
-
+          
           	long wrc;
-
+          
           	wrc = wait_for_completion_timeout(&ctx.done, 10 * HZ);
           	pr_info("antiformat: st[s6] wait=%ld\n", wrc);
           	if (!wrc) {
@@ -4699,29 +4989,29 @@ jobs:
           		rc = -ETIMEDOUT;
           		goto out;
           	}
-
+          
           	pr_info("antiformat: selftest status=%u deny %ld->%ld probe %ld->%ld\n",
           		ctx.status, d0, atomic_long_read(&deny_sbio),
           		p0, atomic_long_read(&probe_sbio));
-
+          
           	if (atomic_long_read(&deny_sbio) != d0)
           		pr_info("antiformat: SELFTEST = DENIED (第④道生效, status=%u)\n", ctx.status);
           	else if (atomic_long_read(&probe_sbio) != p0)
           		pr_info("antiformat: SELFTEST = PASSED (进了判定却被放行)\n");
           	else
           		pr_info("antiformat: SELFTEST = HOOK-NOT-HIT (钩子没进)\n");
-
+          
           out:
           	__free_page(page);
           	return rc;
           }
-
+          
           static void af_st_workfn(struct work_struct *w)
           {
           	(void)w;
           	af_selftest_bio_run(af_st_layer);
           }
-
+          
           /*
            * v3.29: selftest 必须异步。
            *
@@ -4741,11 +5031,11 @@ jobs:
           	af_st_layer = layer;
           	schedule_work(&af_st_work);
           }
-
+          
           static int af_selftest_set(const char *val, const struct kernel_param *kp)
           {
           	int v = 0;
-
+          
           	(void)kp;
           	if (kstrtoint(val, 10, &v) != 0)
           		return -EINVAL;
@@ -4754,12 +5044,12 @@ jobs:
           	af_selftest_schedule(v);
           	return 0;
           }
-
+          
           static const struct kernel_param_ops af_selftest_ops = {
           	.set = af_selftest_set,
           };
           module_param_cb(selftest, &af_selftest_ops, NULL, 0644);
-
+          
           /*
            * 第④道活性观测：hit_* 是“函数被调用”的次数，probe 是“判成整盘”的次数，
            * deny 是“真拦下”的次数。dd 写个文件就能看出哪个挂点在实际承载流量。
@@ -4774,12 +5064,12 @@ jobs:
           			 atomic_long_read(&probe_sbio),
           			 atomic_long_read(&deny_sbio));
           }
-
+          
           static const struct kernel_param_ops af_sbiostat_ops = {
           	.get = af_sbiostat_get,
           };
           module_param_cb(sbiostat, &af_sbiostat_ops, NULL, 0444);
-
+          
           #ifdef AF_BUILTIN
           /*
            * 编进 boot 的形态：late_initcall 保证在 /data 挂之前就跑，但也因此
