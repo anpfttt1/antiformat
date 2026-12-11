@@ -885,7 +885,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.48f");
+          MODULE_VERSION("3.48h");
           
           #define AF_MAX_GUARD 16
           
@@ -3992,6 +3992,36 @@ jobs:
           module_param_cb(prot_refresh, &prot_ops, &prot_arg, 0644);
           MODULE_PARM_DESC(prot_refresh, "write any value to re-cache protected dir inodes now");
           
+          static uint af_dbg_prot = 1;
+          module_param(af_dbg_prot, uint, 0644);
+          MODULE_PARM_DESC(af_dbg_prot, "1 = log create misses with dir ino/dev");
+          
+          static int prot_dump_get(char *buf, const struct kernel_param *kp)
+          {
+          	int off = 0;
+          	int i;
+          
+          	(void)kp;
+          	for (i = 0; i < AF_PROT_MAX; i++) {
+          		if (i >= READ_ONCE(af_prot_cnt))
+          			break;
+          		off += scnprintf(buf + off, PAGE_SIZE - off,
+          				 "%d ino=%llu dev=%u kind=%u\n", i,
+          				 (unsigned long long)af_prot[i].ino,
+          				 af_prot[i].dev, af_prot[i].kind);
+          	}
+          	off += scnprintf(buf + off, PAGE_SIZE - off, "cnt=%d\n",
+          			 READ_ONCE(af_prot_cnt));
+          	return off;
+          }
+          
+          static const struct kernel_param_ops prot_dump_ops = {
+          	.get = prot_dump_get,
+          };
+          
+          module_param_cb(prot_dump, &prot_dump_ops, NULL, 0444);
+          MODULE_PARM_DESC(prot_dump, "protected dir cache dump (read only)");
+          
           static int af_prot_kind(const struct inode *dir)
           {
           	int i;
@@ -4045,8 +4075,22 @@ jobs:
           	if (task_is_afd(current))
           		return 0;
           	kind = af_prot_kind(dir);
-          	if (kind < 0)
+          	if (kind < 0) {
+          		/*
+          		 * 3.48h：3.48g 真机上 create 一路全没命中，disable / ko.off /
+          		 * zz_evil.ko 都能建出来。表在 init 里拍过，要么没填上，要么
+          		 * ino/dev 与 create 时拿到的 dir 对不上（Magisk 挂载层会让
+          		 * kern_path 看到的 inode 与真实父目录不同）。这里把两边的值
+          		 * 都打出来，一次定位，不再靠猜。
+          		 */
+          		if (READ_ONCE(af_dbg_prot))
+          			pr_warn_ratelimited("antiformat: create miss name=%s dir=%llu/%u cnt=%d\n",
+          					    (de && de->d_name.name) ? de->d_name.name : "?",
+          					    dir ? (unsigned long long)dir->i_ino : 0ULL,
+          					    (dir && dir->i_sb) ? (u32)dir->i_sb->s_dev : 0u,
+          					    READ_ONCE(af_prot_cnt));
           		return 0;
+          	}
           	if (!af_create_name_blocked(kind, de))
           		return 0;
           
