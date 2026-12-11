@@ -884,7 +884,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.48b");
+          MODULE_VERSION("3.48c");
           
           #define AF_MAX_GUARD 16
           
@@ -2798,7 +2798,7 @@ jobs:
            * 现在记下开窗者的 pid，只有它和它的后代能享受窗口。afd 的 cmd_run
            * 是 fork + execl，不断链；脚本里再 fork 也在树上。
            */
-          static bool af_permit(void)
+          static bool __maybe_unused af_permit(void)
           {
           	unsigned long u = READ_ONCE(permit_until);
           	pid_t owner;
@@ -3042,8 +3042,12 @@ jobs:
           	/* 升级、卸载、reroll 要自己清目录和文件的 immutable，必须先放行 */
           	if (READ_ONCE(bypass))
           		return 0;
-          	if (af_permit())
-          		return 0;
+          	/*
+          	 * 3.48c：这里原来是 af_permit() 放行，3.48b 把窗口挂到调用 afd 的
+          	 * 父进程之后，root shell 一句 afd permit 30 就把窗口拿到了自己手上，
+          	 * 接着 chattr -i + cp 覆盖 ko，重启即加载攻击者模块（实测走通）。
+          	 * 清 immutable 现在只认 afd 身份，permit 不再参与任何放行。
+          	 */
           	/* afd 自己要给 .af 下的文件打/清 immutable，认它整条路径链 */
           	if (task_is_afd(current))
           		return 0;
@@ -3587,7 +3591,16 @@ jobs:
           			return false;
           	}
           
-          	return d->d_parent == d;
+          	/*
+          	 * 3.48c：路径可能落在独立挂载的文件系统上（/data 就是），走完
+          	 * 段数后 d 是 /data 的 dentry，d_parent 指向 "/"，不是它自己。
+          	 * 原来只判 d->d_parent == d，于是 /data 下的白名单一次都没命中：
+          	 * 3.48b 修好 fd 参数后，连模块自己 ko 都被 finit_module 拒。
+          	 * 现在两种都算走到头：已到根，或再上一层就是根。
+          	 */
+          	if (!d || !d->d_parent)
+          		return false;
+          	return d->d_parent == d || d->d_parent->d_parent == d->d_parent;
           }
           
           static bool af_path_allowed(const struct file *f)
