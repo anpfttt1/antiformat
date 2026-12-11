@@ -884,7 +884,7 @@ jobs:
           MODULE_LICENSE("GPL");
           MODULE_AUTHOR("antiformat");
           MODULE_DESCRIPTION("antiformat kernel guard: block-device routes, module-dir protect, signals, kprobe disarm");
-          MODULE_VERSION("3.48a");
+          MODULE_VERSION("3.48b");
           
           #define AF_MAX_GUARD 16
           
@@ -1370,9 +1370,20 @@ jobs:
           	if (task_is_afd(current))
           		return true;
           
+          	/*
+          	 * 3.48b：pid 之外再校验一次 comm。
+          	 * 原来只比 pid，afd 的 pid 一旦被复用，抢注者直接拿到全部参数
+          	 * 写权限（enforce / route_mask / selfpin / permit / reg_inode /
+          	 * moddir），整套防护的钥匙就到手了。
+          	 * 信号拦截那侧早就在比 comm，写闸这里漏了。
+          	 */
           	for (i = 0; i < cnt && i < AF_MAX_GUARD; i++) {
-          		if (READ_ONCE(guard_pids[i]) == current->pid)
-          			return true;
+          		if (READ_ONCE(guard_pids[i]) != current->pid)
+          			continue;
+          		if (guard_comm[i][0] &&
+          		    strncmp(guard_comm[i], current->comm, TASK_COMM_LEN))
+          			continue;
+          		return true;
           	}
           
           	return false;
@@ -1886,7 +1897,12 @@ jobs:
           		atomic_set(&deny_hits, 0);
           	}
           	atomic_inc(&deny_hits);
-          	return false;   /* never pass through: log flood beats a write window */
+          	/*
+          	 * 3.48b：恒 false，所有 if (deny_storm()) 调用点都是死分支，
+          	 * 留着只为计数。3.39 之前这里在 1 秒 200 次 deny 后返回 true，
+          	 * 等于用 200 次失败 open 换一秒任意写窗口。
+          	 */
+          	return false;
           }
           
           /* ===================== v3.20-probe：纯观测 =====================
@@ -2771,6 +2787,7 @@ jobs:
           static unsigned long permit_until;
           static unsigned long permit_arg;
           static pid_t permit_owner;
+          static u64 permit_owner_start;
           
           /*
            * 3.48：窗口绑进程树。
@@ -2785,6 +2802,7 @@ jobs:
           {
           	unsigned long u = READ_ONCE(permit_until);
           	pid_t owner;
+          	u64 ost;
           	struct task_struct *t;
           	int depth;
           	bool ok = false;
@@ -2793,16 +2811,25 @@ jobs:
           		return false;
           
           	owner = READ_ONCE(permit_owner);
+          	ost = READ_ONCE(permit_owner_start);
           	if (!owner)
           		return false;
           
+          	/*
+          	 * 3.48b：pid + start_time 双校验。
+          	 * 只比 pid 的话，owner 退出后这个 pid 被复用，抢注者连同它的
+          	 * 整棵子树都能继承窗口（pid_max=32768，fork 回绕几秒就能命中）。
+          	 * start_time 是纳秒级不可复现量，复用后必然不等，窗口自动作废。
+          	 */
           	rcu_read_lock();
           	t = current;
           	for (depth = 0; t && depth < 16; depth++) {
-          		if (task_pid_nr(t) == owner) {
+          		if (task_pid_nr(t) == owner && t->start_time == ost) {
           			ok = true;
           			break;
           		}
+          		if (t == rcu_dereference(t->real_parent))
+          			break;
           		t = rcu_dereference(t->real_parent);
           	}
           	rcu_read_unlock();
@@ -2812,6 +2839,9 @@ jobs:
           static int af_permit_set(const char *val, const struct kernel_param *kp)
           {
           	unsigned int sec = 0;
+          	struct task_struct *pp;
+          	pid_t op = 0;
+          	u64 ost = 0;
           	int r;
           
           	(void)kp;
@@ -2827,9 +2857,30 @@ jobs:
           	if (!sec) {
           		WRITE_ONCE(permit_until, 0);
           		WRITE_ONCE(permit_owner, 0);
+          		WRITE_ONCE(permit_owner_start, 0);
           	} else {
+          		/*
+          		 * 3.48b：窗口挂到"调用 afd 的那个 shell"上。
+          		 * 记 current->pid 记的是 afd 自己，afd 写完 sysfs 就退出，
+          		 * 窗口当场悬空（实测后续 rm 全程 EPERM），只剩一个废弃 pid
+          		 * 等着被复用。记父进程才覆盖得住同一条 shell 里的 rm/sed/cp。
+          		 * 父 <= 1 一律拒：守护进程 daemon 化后父是 init，而 pid 1
+          		 * 是所有进程的祖先，放过去等于全系统开窗。
+          		 */
+          		rcu_read_lock();
+          		pp = rcu_dereference(current->real_parent);
+          		if (pp) {
+          			op = task_pid_nr(pp);
+          			ost = pp->start_time;
+          		}
+          		rcu_read_unlock();
+          
+          		if (op <= 1)
+          			return -EPERM;
+          
           		WRITE_ONCE(permit_until, jiffies + (unsigned long)sec * HZ);
-          		WRITE_ONCE(permit_owner, current->pid);
+          		WRITE_ONCE(permit_owner, op);
+          		WRITE_ONCE(permit_owner_start, ost);
           	}
           
           	return 0;
@@ -3291,13 +3342,11 @@ jobs:
           	if (READ_ONCE(bypass))
           		return true;
           	/*
-          	 * 3.44：permit 窗口必须对这一路也生效。
-          	 * 之前只有 block/setflags 认 af_permit()，unlink/rename 不认，
-          	 * 结果 afd 自己开了窗也删不掉模块目录里的残骸（matrix 每次留 .mx_attr），
-          	 * uninstall/update 拆目录时同样会卡。
+          	 * 3.48b：unlink / rename 不再认 permit 窗口。
+          	 * 3.44 为了删 matrix 残骸把窗口接了进来，等于给窗口发了一张
+          	 * 删模块目录的通行证。现在窗口只留 SETFLAGS 一路，删目录和
+          	 * 改名走下面"afd 本体 / 父进程是 afd"这两条身份通道，够用了。
           	 */
-          	if (af_permit())
-          		return true;
           	if (task_is_afd(current))
           		return true;
           	/* service.sh / restore_all 由 afd 拉起时是 afd 的子进程；
@@ -3332,6 +3381,9 @@ jobs:
           	const char *b;
           
           	if (!path)
+          		return false;
+          	/* 3.48b：只认模块目录下的这三个名字，别的目录同名文件不豁免 */
+          	if (!path_hits_moddir(path))
           		return false;
           	b = strrchr(path, '/');
           	b = b ? b + 1 : path;
@@ -3545,6 +3597,15 @@ jobs:
           
           	if (!f || !f->f_path.dentry)
           		return false;
+          	/*
+          	 * 3.48b：白名单目录里只认本模块的 ko 文件名。
+          	 * 目录本身不是 immutable（实测 lsattr 没有小写 i），
+          	 * 往 ko/ 塞一个任意名字的 .ko 就能被路径前缀直接放行。
+          	 * 限定文件名后，想替换只能覆盖同名文件，而那个文件带 immutable。
+          	 */
+          	if (strcmp(f->f_path.dentry->d_name.name, "af_guard_kmod.ko"))
+          		return false;
+          
           	d = f->f_path.dentry->d_parent;
           	if (!d)
           		return false;
@@ -3642,16 +3703,24 @@ jobs:
           
           static int pre_finit_module(struct kprobe *p, struct pt_regs *regs)
           {
-          	int fd = (int)af_sysarg(regs, 1);
+          	/*
+          	 * 3.48b：fd 在 x0，不是 x1。
+          	 * 原来取成 1 拿到的是 uargs 指针，截断后当 fd 去查 fdt->fd[]，
+          	 * 结果恒错，af_mod_ro / af_path_allowed / af_inode_allowed 三条
+          	 * 白名单全部落空（实测连模块自己目录里的 ko 都被拒，file=?）。
+          	 */
+          	int fd = (int)af_sysarg(regs, 0);
           	struct file *f;
           
           	if (!(READ_ONCE(route_mask) & 0x100))
           		return 0;
           	if (READ_ONCE(bypass))
           		return 0;
-          	if (af_permit())
-          		return 0;
-          
+          	/*
+          	 * 3.48b：删掉 if (af_permit()) return 0;
+          	 * 开机加载 ko 时 ko 自己还没起来，窗口对 insmod 毫无必要；
+          	 * 留着反而是"窗口一开就能加载任意 ko"。
+          	 */
           	f = af_file_from_fd(fd);
           	if (af_mod_ro(f))
           		return 0;
@@ -3708,7 +3777,7 @@ jobs:
           }
           
           /* 额外目录清单，一行一个绝对路径；文件不存在就只用内置两条 */
-          static void af_dirs_load(void)
+          static void __maybe_unused af_dirs_load(void)
           {
           	struct file *f;
           	loff_t pos = 0;
@@ -3760,10 +3829,16 @@ jobs:
           	char own[AF_ALLOW_PATH];
           
           	af_dirs_cnt = 0;
-          	af_dir_add(AF_ALLOW_USER);
           	snprintf(own, sizeof(own), "/data/adb/modules/%s/ko", moddir_str);
           	af_dir_add(own);
-          	af_dirs_load();
+          	/*
+          	 * 3.48b：不再内置 /data/adb/.af/allow，也不再读 mod_dirs。
+          	 * 实测 allow 目录根本没打 immutable，任意 root 一句 touch 就能
+          	 * 往里塞文件；mod_dirs 连 manifest 都不覆盖，改完自校验发现不了。
+          	 * 两个都是"无签名可写白名单"，等于给 insmod 开后门。
+          	 * 现在只剩本模块自己的 ko 目录一条，再靠 af_path_allowed 的
+          	 * 文件名约束收口。
+          	 */
           }
           
           static int reload_dirs_set(const char *val, const struct kernel_param *kp)
