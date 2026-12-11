@@ -2,8 +2,11 @@
 #
 # antiformat - 分区写保护（in-tree LSM）
 #
+# 注意：本文件被 source 进 security/Kconfig 已有的 menu 块内部，
+# 因此这里不能再自己开 menu/endmenu，否则会跨文件错配。
+#
 
-menu "Antiformat Partition Guard"
+comment "Antiformat Partition Guard"
 
 config AF_GUARD
 	bool "Enable antiformat partition write guard"
@@ -112,5 +115,3 @@ config AF_BIO_WRITE
 	  enabling: this can turn a working phone into a bootloop.
 
 endif
-
-endmenu
