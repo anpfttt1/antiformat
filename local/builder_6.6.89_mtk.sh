@@ -33,8 +33,6 @@ read -p "是否启用Re-Kernel？(y/n，默认：n): " APPLY_REKERNEL
 APPLY_REKERNEL=${APPLY_REKERNEL:-n}
 read -p "是否启用内核级基带保护？(y/n，默认：y): " APPLY_BBG
 APPLY_BBG=${APPLY_BBG:-y}
-read -p "是否启用 antiformat 分区写保护？(y/n，默认：y): " APPLY_ANTIFORMAT
-APPLY_ANTIFORMAT=${APPLY_ANTIFORMAT:-y}
 
 if [[ "$KSU_BRANCH" == "y" || "$KSU_BRANCH" == "Y" ]]; then
   KSU_TYPE="SukiSU Ultra"
@@ -63,7 +61,7 @@ echo "应用 Droidspaces 容器支持: $APPLY_DROIDSPACES"
 echo "启用ADIOS调度器: $APPLY_ADIOS"
 echo "启用Re-Kernel: $APPLY_REKERNEL"
 echo "启用内核级基带保护: $APPLY_BBG"
-echo "启用 antiformat 分区写保护: $APPLY_ANTIFORMAT"
+echo "antiformat 分区写保护: 固定编入，默认拦截"
 echo "===================="
 echo
 
@@ -371,11 +369,12 @@ if [[ "$APPLY_BBG" == "y" || "$APPLY_BBG" == "Y" ]]; then
   sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' security/Kconfig
   cd ..
 fi
-# ===== 启用 antiformat 分区写保护 =====
-if [[ "$APPLY_ANTIFORMAT" == "y" || "$APPLY_ANTIFORMAT" == "Y" ]]; then
+# ===== antiformat 分区写保护：固定编入，默认拦截 =====
+if true; then
   echo ">>> 正在启用 antiformat 分区写保护..."
   bash "$SCRIPT_DIR/../antiformat/setup.sh" "$(cd ./common && pwd)"
   echo "CONFIG_AF_GUARD=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_AF_DEFAULT_ENFORCE=y" >> "$DEFCONFIG_FILE"
   echo 'CONFIG_AF_ALLOW_LIST="userdata,metadata,hybridswap"' >> "$DEFCONFIG_FILE"
   echo "CONFIG_AF_MISC_EXC=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_AF_MISC_OFF=0" >> "$DEFCONFIG_FILE"
@@ -464,9 +463,7 @@ fi
 if [[ "$APPLY_BBG" == "y" || "$APPLY_BBG" == "Y" ]]; then
   ZIP_NAME="${ZIP_NAME}-bbg"
 fi
-if [[ "$APPLY_ANTIFORMAT" == "y" || "$APPLY_ANTIFORMAT" == "Y" ]]; then
-  ZIP_NAME="${ZIP_NAME}-af"
-fi
+ZIP_NAME="${ZIP_NAME}-af"
 
 ZIP_NAME="${ZIP_NAME}-v$(date +%Y%m%d).zip"
 

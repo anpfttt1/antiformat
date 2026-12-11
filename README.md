@@ -15,9 +15,10 @@
 
 | 输入 | 默认 | 作用 |
 |---|---|---|
-| `antiformat_enable` | true | 把 `antiformat/` 接进 `security/` 并写入 `CONFIG_AF_*` |
 | `fast_test` | true | 关 debug info，编译快约 40%，产物不用于抓栈 |
 | `ccache_update` | false | 强制刷新本分支的 ccache 缓存 |
+
+antiformat 没有开关：每次构建都接进 `security/`，`CONFIG_AF_GUARD=y` + `CONFIG_AF_DEFAULT_ENFORCE=y`，**开机即拦**。要排查误拦只能在设备上临时切回 dryrun（`verify.sh --func` 就是这么做的），编译期不再提供关闭入口。
 
 ## 产物验证
 
